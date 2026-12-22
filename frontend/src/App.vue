@@ -12,7 +12,6 @@ import {
   ArrowUp,
   ArrowDown,
   ArrowUpRight,
-  ArrowRightLeft,
   ShieldCheck,
   AtSign,
   Check,
@@ -49,9 +48,20 @@ import type {
   Mode,
   User,
   Scenario,
+  Rule,
+  Supervision,
 } from './types'
 import { api } from './types'
-import { resolveAudience, stripMentions, supervisionPair, supervisionAudience } from './audience.js'
+import { resolveAudience, stripMentions } from './audience.js'
+import {
+  initialGraph,
+  graphAudience,
+  graphSummary,
+  roleFor,
+  orderedReplies,
+  passedChecks,
+} from './supervision.js'
+import SupervisionEditor from './SupervisionEditor.vue'
 import Avatar from './Avatar.vue'
 import Reply from './Reply.vue'
 import MemberForm from './MemberForm.vue'
@@ -191,7 +201,7 @@ const modes = [
     id: 'supervise',
     name: '实时监督',
     icon: ShieldCheck,
-    note: '一人定方向，一人执行，逐段核对并打断偏离',
+    note: '自定义多人监督，逐段检查，单独打断纠偏',
   },
   { id: 'review', name: '交叉讨论', icon: MessagesSquare, note: '独立回答、交叉复议、汇总' },
   { id: 'debate', name: '正反辩论', icon: Scale, note: '轮流分配立场，辩论两轮后总结' },
@@ -199,21 +209,57 @@ const modes = [
 ] as const
 const activeMode = computed(() => modes.find((m) => m.id === mode.value)!)
 const supervised = computed(() => mode.value === 'supervise')
-const pair = ref<number[]>([0, 0])
-const pairKey = computed(() => pref + 'pair.' + rid.value)
-function savePair(ids: number[]) {
-  pair.value = ids
-  if (rid.value) localStorage.setItem(pairKey.value, JSON.stringify(ids))
+const settings = ref<Supervision>({ rules: [], revision: 0, needs_review: false })
+const reviewMember = ref(0)
+const rules = computed<Rule[]>(() =>
+  initialGraph(
+    members.value,
+    settings.value,
+    localStorage.getItem(pref + 'pair.' + rid.value),
+    chosen.value,
+  ),
+)
+const stats = computed(() => graphSummary(rules.value))
+const savingRules = ref(false)
+const relationSummary = computed(() =>
+  members.value
+    .map((p) => {
+      const targets = members.value.filter((m) =>
+        rules.value.some((r) => r.supervisor === p.id && r.executor === m.id),
+      )
+      return targets.length ? p.name + ' → ' + targets.map((m) => m.name).join('、') : ''
+    })
+    .filter(Boolean)
+    .join('   ·   '),
+)
+function openSupervision(id = 0) {
+  if (!rid.value || loading.value || pending.value || savingRules.value) return
+  reviewMember.value = id
+  show('supervision')
 }
-function loadPair() {
-  const ids = supervisionPair(members.value, localStorage.getItem(pairKey.value), chosen.value)
-  if (members.value.length >= 2) savePair(ids)
-  else pair.value = ids
+async function saveSupervision(edges: Rule[], revision: number) {
+  if (savingRules.value || busy.value || pending.value) return
+  const room = rid.value
+  savingRules.value = true
+  try {
+    const saved = await api(base.value + '/supervision', 'PUT', { rules: edges, revision })
+    if (rid.value !== room) return
+    settings.value = saved
+    if (modal.value === 'supervision') {
+      close()
+      changeMode('supervise')
+    }
+  } catch (e) {
+    error(e)
+    if (room === rid.value) await selectRoom(room, false)
+  } finally {
+    savingRules.value = false
+  }
 }
 const needsChoice = ref(false)
 const audience = computed(() =>
   supervised.value
-    ? supervisionAudience(members.value, pair.value, draft.value)
+    ? graphAudience(members.value, rules.value, draft.value, settings.value.needs_review)
     : resolveAudience(
         members.value,
         chosen.value,
@@ -225,7 +271,7 @@ const audience = computed(() =>
 const targets = computed(() => members.value.filter((m) => audience.value.ids.includes(m.id)))
 const selected = computed(() => (audience.value.all ? [] : targets.value))
 function isSelected(id: number) {
-  if (supervised.value) return pair.value.includes(id)
+  if (supervised.value) return !!roleFor(id, rules.value)
   return chosen.value.includes(id) || selected.value.some((m) => m.id === id)
 }
 const native = computed(() => mode.value === 'native')
@@ -271,10 +317,7 @@ async function refreshAccount() {
 }
 function toggleMember(id: number) {
   if (supervised.value) {
-    if (!busy.value && !pending.value && id !== pair.value[0]) {
-      savePair([pair.value[0], id])
-      input.value?.focus()
-    }
+    openSupervision(id)
     return
   }
   if (audience.value.namedAll) {
@@ -308,8 +351,8 @@ function identify(m: Member) {
   const live = messages.value.find((x) => x.member === m.id && ['running', 'queued'].includes(x.status))
   if (live?.step === 7) return '正在核对'
   if (live?.step === 4) return '正在定方向'
-  if (!live && supervised.value && pair.value.includes(m.id))
-    return (pair.value[0] === m.id ? '监督人' : '执行人') + ' · ' + m.role
+  if (!live && supervised.value && roleFor(m.id, rules.value))
+    return roleFor(m.id, rules.value) + ' · ' + m.role
   return live?.status === 'running' ? '正在回复' : live ? '排队中' : m.role
 }
 function replaceMembers(list: Member[]) {
@@ -318,7 +361,6 @@ function replaceMembers(list: Member[]) {
     if (!chosen.value.length) needsChoice.value = true
   }
   members.value = list
-  if (supervised.value) loadPair()
 }
 function bottom() {
   nextTick(() => {
@@ -359,7 +401,7 @@ async function selectRoom(id: number, reset = true) {
     quote.value = saved?.quote || null
     needsChoice.value = saved?.needsChoice || false
     members.value = []
-    pair.value = [0, 0]
+    settings.value = { rules: [], revision: 0, needs_review: false }
     messages.value = []
     workspace.value = ''
     busy.value = false
@@ -372,6 +414,7 @@ async function selectRoom(id: number, reset = true) {
   try {
     const data = await api(base.value)
     if (seq !== refreshing) return
+    settings.value = data.supervision || { rules: [], revision: 0, needs_review: false }
     replaceMembers(data.members)
     messages.value = data.messages
     workspace.value = data.workspace || ''
@@ -409,6 +452,8 @@ function receive(ev: any) {
     else messages.value[ix] = m
     if (pinned.value) bottom()
   } else if (ev.type === 'members') replaceMembers(ev.data)
+  else if (ev.type === 'supervision' && ev.data.revision >= settings.value.revision)
+    settings.value = ev.data
   else if (ev.type === 'workspace') workspace.value = ev.data
   else if (ev.type === 'busy') busy.value = ev.data
   else if (ev.type === 'error') error(ev.detail)
@@ -526,7 +571,6 @@ function atInput() {
 }
 function changeMode(id: Mode) {
   mode.value = id
-  if (supervised.value) loadPair()
   if (rid.value) localStorage.setItem(pref + 'mode.' + rid.value, id)
   menu.value = ''
   input.value?.focus()
@@ -544,7 +588,7 @@ let previousRequest = { key: '', id: '' }
 async function submit() {
   if (!canSend.value || busy.value) return
   let text = draft.value.trim()
-  const ids = supervised.value ? [...pair.value] : targets.value.map((m) => m.id)
+  const ids = targets.value.map((m) => m.id)
   if (quote.value)
     text = '引用 ' + quote.value.name + '「' + quote.value.content.slice(0, 600) + '」\n\n' + text
   if (text.length > 12000) {
@@ -566,7 +610,9 @@ async function submit() {
     const args = {
       text,
       mode: mode.value,
-      ...(supervised.value ? { supervisor_id: ids[0] } : {}),
+      ...(supervised.value
+        ? { rules: rules.value, supervision_revision: settings.value.revision }
+        : {}),
       members: native.value && audience.value.all ? [] : ids,
       ...limits.value,
       native_count: nativeCount.value,
@@ -599,24 +645,22 @@ async function stop(m?: Message) {
     error(e)
   }
 }
-const visible = computed(() => {
-  const list: Message[] = []
-  const roots = new Map<string, Message>()
-  for (const m of messages.value)
-    if (
-      (m.step && m.role === '原生蜂群' && !m.member) ||
-      ([5, 6].includes(m.step) && m.status === 'done')
-    )
-      roots.set(m.batch, m)
-  let last = ''
-  for (const m of messages.value) {
-    if (last !== m.batch && roots.has(last)) list.push(roots.get(last)!)
-    last = m.batch
-    if (m !== roots.get(last)) list.push(m)
-  }
-  if (roots.has(last)) list.push(roots.get(last)!)
-  return list
-})
+const visible = computed(() => orderedReplies(messages.value))
+const passed = computed(() => passedChecks(messages.value))
+const expandedChecks = ref(new Set<string>())
+function toggleChecks(batch: string) {
+  if (expandedChecks.value.has(batch)) expandedChecks.value.delete(batch)
+  else expandedChecks.value.add(batch)
+}
+function showReply(m: Message) {
+  return (
+    m.step !== 7 ||
+    m.status !== 'done' ||
+    m.steps?.[0]?.decision !== 'pass' ||
+    !passed.value.has(m.batch) ||
+    expandedChecks.value.has(m.batch)
+  )
+}
 // A stream update replaces just one message. Reuse lengths of the other visible replies.
 const lengths = new WeakMap<Message, number>()
 const presentations = computed(() => {
@@ -681,6 +725,7 @@ const stateNames: Record<Message['status'], string> = {
   running: '回复中',
   done: '已完成',
   stopped: '已停止',
+  skipped: '未启动',
   failed: '失败',
 }
 function jumpToReply(id: number) {
@@ -900,9 +945,7 @@ onBeforeUnmount(() => {
               selected.length ? '点名成员' : '临时专家'
             }}，并汇总回复。
           </p>
-          <p v-else-if="supervised">
-            监督人先给出验收标准。执行人逐段汇报，偏离时会被打断并按要求重做。
-          </p>
+          <p v-else-if="supervised">按关系分配监督人。发现偏离时，可只打断对应的执行人。</p>
           <p v-else-if="members.length">让 {{ members.length }} 位成员一起回答，或用 <b>@</b> 点名。</p>
           <p v-else>配置你的专属成员，也可以直接开启原生蜂群。</p>
           <button v-if="!members.length" class="btn dark" @click="edit(null)">
@@ -926,7 +969,19 @@ onBeforeUnmount(() => {
             >
               {{ new Date(m.created).toLocaleDateString('zh-CN', { month: 'long', day: 'numeric' }) }}
             </div>
+            <button
+              v-if="passed.get(m.batch)?.[0] === m.id"
+              type="button"
+              class="show-checks"
+              :aria-expanded="expandedChecks.has(m.batch)"
+              @click="toggleChecks(m.batch)"
+            >
+              <ShieldCheck :size="16" />{{ passed.get(m.batch)?.length }} 次核对已通过
+              <span>{{ expandedChecks.has(m.batch) ? '收起记录' : '展开记录' }}</span>
+              <ChevronDown :size="14" />
+            </button>
             <Reply
+              v-if="showReply(m)"
               :message="m"
               :compact="compact(m)"
               :many="(presentations.get(m.batch)?.count || 0) >= 5"
@@ -954,42 +1009,24 @@ onBeforeUnmount(() => {
             {{ quote.name }} · {{ quote.content.slice(0, 75)
             }}<button class="icon" @click="quote = null"><X /></button>
           </div>
-          <div class="pairing" v-if="supervised">
-            <template v-for="(title, i) in ['监督人', '执行人']" :key="title">
+          <div v-if="supervised" class="review-strip">
+            <div>
               <button
-                v-if="i"
-                class="icon"
-                title="交换监督人与执行人"
-                aria-label="交换监督人与执行人"
-                :disabled="busy || pending || !pair[0] || !pair[1]"
-                @click="savePair([pair[1], pair[0]])"
+                class="open-review"
+                type="button"
+                aria-label="设置监督关系"
+                :disabled="pending || loading"
+                @click="openSupervision()"
               >
-                <ArrowRightLeft :size="15" />
+                <ShieldCheck :size="16" />监督关系<ChevronDown :size="14" />
               </button>
-              <label>
-                <span>{{ title }}</span>
-                <select
-                  :aria-label="title"
-                  v-model.number="pair[i]"
-                  @change="savePair([...pair])"
-                  :disabled="busy || pending"
-                >
-                  <option :value="0" disabled>选择成员</option>
-                  <option
-                    v-for="p in members"
-                    :key="p.id"
-                    :value="p.id"
-                    :disabled="p.id === pair[1 - i]"
-                  >
-                    {{ p.name }} · {{ p.role
-                    }}{{ i && ['auto', 'develop'].includes(p.access) ? ' · 可写入' : '' }}
-                  </option>
-                </select>
-              </label>
-            </template>
-            <small :class="{ 'pair-alert': audience.problem }">{{
-              audience.problem ||
-              '逐段核对，偏离就打断。每轮最多检查 16 次、重做 2 次，会额外使用会员额度。'
+              <b v-if="rules.length">{{ stats.people }} 位成员 · {{ rules.length }} 条关系</b>
+              <span v-if="stats.workers > limits.limit" class="wait-info"
+                >最多同时执行 {{ limits.limit }} 人</span
+              >
+            </div>
+            <small :class="{ warning: audience.problem }" :title="relationSummary">{{
+              audience.problem || relationSummary
             }}</small>
           </div>
           <div v-else class="recipients">
@@ -1205,17 +1242,10 @@ onBeforeUnmount(() => {
           <button
             class="pick"
             @click="toggleMember(p.id)"
-            :aria-label="
-              supervised ? (pair[0] === p.id ? '监督人' : '设为执行人') + p.name : '点名' + p.name
-            "
-            :disabled="supervised && (pair[0] === p.id || busy || pending)"
+            :aria-label="supervised ? '设置' + p.name + '的监督关系' : '点名' + p.name"
+            :disabled="supervised && pending"
             :aria-pressed="isSelected(p.id)"
-            :title="
-              (supervised ? (pair[0] === p.id ? '监督人 ' : '设为执行人 ') : '@') +
-              p.name +
-              ' · ' +
-              modelName(p.model)
-            "
+            :title="(supervised ? '设置监督关系 · ' : '@') + p.name + ' · ' + modelName(p.model)"
           >
             <Avatar :index="p.avatar" /><span class="col"
               ><b>{{ p.name }}</b
@@ -1237,11 +1267,19 @@ onBeforeUnmount(() => {
         </div>
         <button class="invite" @click="edit(null)"><UserPlus :size="16" />添加成员</button>
         <div class="aside-note">
-          {{
-            supervised ? '点击成员设为执行人，输入框上方可更换监督人。' : '点击成员可点名，支持多选。'
-          }}
+          {{ supervised ? '点击成员，设置他要监督的人和检查方式。' : '点击成员可点名，支持多选。' }}
         </div>
       </div>
+      <button class="how review-how" @click="openSupervision()" :disabled="pending || loading">
+        <span class="how-top"
+          ><ShieldCheck :size="17" />监督关系<ChevronRight class="push" :size="15"
+        /></span>
+        <span>{{
+          rules.length
+            ? stats.reviewers + ' 位监督人 · ' + stats.workers + ' 位执行人'
+            : '为每位成员指定监督对象'
+        }}</span>
+      </button>
       <button class="how" @click="openNative">
         <span class="how-top"
           ><Network :size="17" />原生蜂群<ChevronRight class="push" :size="15"
@@ -1252,13 +1290,26 @@ onBeforeUnmount(() => {
     <div v-if="notice && !modal" class="toast" role="alert">{{ notice }}</div>
     <dialog
       ref="dialog"
-      :class="{ wide: modal === 'library' || modal === 'person' }"
+      :class="{ wide: modal === 'library' || modal === 'person', graph: modal === 'supervision' }"
       @cancel="close"
       @click.self="close"
     >
       <div class="modal-box">
+        <SupervisionEditor
+          v-if="modal === 'supervision'"
+          :members="members"
+          :rules="rules"
+          :revision="settings.revision"
+          :needs-review="settings.needs_review"
+          :member="reviewMember"
+          :disabled="busy || pending || savingRules"
+          :limit="limits.limit"
+          @save="saveSupervision"
+          @close="close"
+        />
         <MemberForm
-          v-if="modal === 'person'"
+          v-else-if="modal === 'person'"
+          @supervise="openSupervision"
           :person="editing"
           :account="account"
           :count="members.length"

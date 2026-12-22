@@ -30,19 +30,33 @@ const names = {
       <ScanEye v-else-if="live" :size="16" />
       <CornerDownLeft v-else-if="outcome === 'correct'" :size="16" />
       <PauseCircle v-else :size="16" />
-      <strong>{{ message.name }} · {{ names[outcome] }}</strong>
-      <span>第 {{ step?.number }} 次 · {{ step?.title }}</span>
+      <strong
+        >{{ message.name }} → {{ step?.executor }} ·
+        {{
+          step?.policy === 'notify' && (outcome === 'correct' || outcome === 'pause')
+            ? '仅提醒'
+            : step?.policy === 'confirm' && outcome === 'correct'
+              ? '待裁决'
+              : names[outcome]
+        }}</strong
+      >
+      <span>第 {{ step?.number }} 次 · {{ step?.title }}{{ step?.code ? ' · 已查看差异' : '' }}</span>
       <small v-if="step?.duration">{{ (step.duration / 1000).toFixed(1) }} 秒</small>
-      <button v-if="live" class="plain" @click="$emit('stop')" aria-label="停止监督与执行">
-        <Square :size="12" />停止本轮
+      <button
+        v-if="live && step?.policy !== 'notify'"
+        class="plain"
+        @click="$emit('stop')"
+        :aria-label="'停止执行人' + step?.executor"
+      >
+        <Square :size="12" />停止该执行人
       </button>
     </div>
     <details v-if="outcome === 'pass'">
-      <summary :title="step?.detail">{{ step?.executor }} · {{ step?.detail }}</summary>
+      <summary :title="step?.detail">{{ step?.detail }}</summary>
       <p>{{ message.content }}</p>
     </details>
     <template v-else>
-      <div class="source">{{ step?.executor }} · {{ step?.detail }}</div>
+      <div class="source">{{ step?.detail }}</div>
       <LiveStatus v-if="live" :message="message" />
       <p v-else>{{ message.content || message.detail }}</p>
     </template>

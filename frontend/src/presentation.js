@@ -64,7 +64,8 @@ export function liveLabel(message, elapsed) {
   if (
     message.step === 7 ||
     message.detail?.includes('正在重试') ||
-    message.detail?.startsWith('等待监督人')
+    message.detail?.startsWith('等待监督人') ||
+    /^等待 \d+ 人核对/.test(message.detail || '')
   )
     return message.detail || '正在核对'
   const action = message.steps?.find((s) => s.status === 'running')

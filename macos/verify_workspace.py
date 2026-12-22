@@ -75,6 +75,26 @@ async def verify():
                 for record in records[1:]:
                     await changes.rollback(store, room, record["id"])
             assert list(project.iterdir()) == [source] and source.read_bytes() == initial
+            # A historical draft is not a file. Verify the installed tools can
+            # distinguish expired proposals from out-of-range reads.
+            draft = workspace.proposal(job.project, "swarm/recovery.py", "PRIVATE_DRAFT")
+            await store.execute(
+                "INSERT INTO swarm_actions(action_id,room,msg,member_id,status,data) "
+                "VALUES(%s,%s,%s,%s,'expired',%s)",
+                ("d" * 32, room, job.rows[1]["id"], people[0]["id"], db.encode(draft)),
+            )
+            message, _, ok = await call(2, "read_file", path="swarm/recovery.py")
+            assert not ok and "已过期" in message and "未写入" in message
+            assert "PRIVATE_DRAFT" not in message and not (project / "swarm").exists()
+            page = project / "recovery-design.md"
+            page.write_text("测" * 1045 + "\n")
+            message, _, ok = await call(2, "read_file", path=page.name)
+            assert ok and message == page.read_text() and len(message) == 1046
+            message, _, ok = await call(2, "read_lines", path=page.name, start_line=2, end_line=4)
+            assert not ok and "共 1 行" in message
+            message, _, ok = await call(2, "read_file", path=page.name, offset=False)
+            assert not ok and "offset" in message
+            print("Bundled draft state, default offset, UTF-8 text and EOF diagnostics OK")
             # Use the embedded runtime for both the large file tools and a restart.
             large = project / "large.txt"
             raw = b"stable\r\n" * 160000 + b"flag=0\r\n" + b"outside\r\n" * 80000

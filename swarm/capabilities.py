@@ -152,6 +152,33 @@ ARG_TYPES = {"integer": int, "string": str, "array": list}
 PARTIAL = -1
 
 
+def checked_arguments(tool, raw):
+    schema = TOOLS[tool]["inputSchema"]["properties"]
+    args = raw.copy()
+    if tool in READS or tool == "swarm_attachment":
+        if tool in {"swarm_read_file", "swarm_attachment"}:
+            args.setdefault("offset", 0)
+        elif tool == "swarm_search_file":
+            args.setdefault("start_line", 1)
+        for key, spec in schema.items():
+            value = args.get(key)
+            if (
+                spec["type"] == "integer"
+                and isinstance(value, str)
+                and len(value) <= 10
+                and value.isascii()
+                and value.isdecimal()
+            ):
+                args[key] = int(value)
+    if set(args) != set(schema) or any(
+        type(args[k]) is not ARG_TYPES[v["type"]] for k, v in schema.items()
+    ):
+        types = {"integer": "整数", "string": "字符串", "array": "数组"}
+        fields = "、".join(f"{k}（{types[v['type']]}）" for k, v in schema.items())
+        raise ValueError(f"工具参数不符合要求，请只传 {fields}")
+    return args
+
+
 def allowed(person, files):
     names = []
     if person.get("_monitored"):
@@ -189,6 +216,7 @@ def directions(person, files):
         parts.append(
             "项目相对路径根目录为 . ，用 swarm_list_files 列目录。查阅文本可用 swarm_search_file"
             "（start_line=1）搜索、swarm_read_lines 按行查看，或 swarm_read_file 按字符分页（offset 从 0 开始）。"
+            "草稿状态只是历史记录，申请不等于已写入。先查实际文件，缺失时说明路径和回执，勿猜测审批结果。"
         )
         if person["access"] != "read":
             patch_tool = (
@@ -271,6 +299,8 @@ class Tools:
     @asynccontextmanager
     async def connect(self, client):
         names = {key for person in self.batch.people or [{}] for key in allowed(person, self.files)}
+        if self.batch.supervision:
+            names.add("swarm_progress")
         if not names:
             yield
         elif self.batch.root:
@@ -359,7 +389,11 @@ class Tools:
             ):
                 return
             m["turn_id"] = p["turnId"]
-            person = self.people.get(m["member"], {})
+            person = (
+                self.batch.supervision.person(m)
+                if self.batch.supervision
+                else self.people.get(m["member"], {})
+            )
             tool = p.get("tool")
             args = p.get("arguments")
             if not isinstance(tool, str) or tool not in TOOLS or not isinstance(args, dict):
@@ -379,11 +413,7 @@ class Tools:
             try:
                 if tool not in allowed(person, self.files):
                     raise ValueError("成员没有此权限")
-                schema = TOOLS[tool]["inputSchema"]["properties"]
-                if set(args) != set(schema) or any(
-                    type(args[k]) is not ARG_TYPES[v["type"]] for k, v in schema.items()
-                ):
-                    raise ValueError("工具参数不符合要求")
+                args = checked_arguments(tool, args)
                 if m["status"] != "running" or fut.done():
                     raise ValueError("成员已停止")
                 if "path" in args:
@@ -394,12 +424,30 @@ class Tools:
                         raise ValueError("路径不能为空，请使用项目相对路径")
                     args = args | {"path": path or "."}
                 if self.batch.supervision and person.get("_monitored"):
-                    await self.batch.supervision.before_tool(m, tool, args, fut)
+                    await self.batch.supervision.lanes[m["member"]].before_tool(m, tool, args, fut)
                     if m["status"] != "running" or self.batch.stopping or fut.done():
                         raise ValueError("本轮监督已停止")
                 result = await self.execute(m, person, tool, args, step, fut)
+                if (
+                    self.batch.supervision
+                    and tool == "swarm_run_check"
+                    and m["status"] == "running"
+                ):
+                    await self.batch.supervision.lanes[m["member"]].check(
+                        "测试结果", args["runner"] + (" · 通过" if result[2] else " · 未通过")
+                    )
             except (OSError, ValueError) as exc:
                 result = (changes.reason(exc), None, False)
+                if isinstance(exc, FileNotFoundError) and tool in READS:
+                    notes = await changes.recent_actions(self.batch.store, m["room"], self.project)
+                    if state := notes.get(args["path"]):
+                        result = (
+                            f"当前文件不存在。该路径最近的草稿{state}。请先核对目录及修改记录。",
+                            None,
+                            False,
+                        )
+                elif isinstance(exc, FileNotFoundError) and tool == "swarm_list_files":
+                    result = ("目录不存在，请从项目根目录 . 逐级核对相对路径", None, False)
                 if isinstance(args.get("path"), str) and step["title"] == LABELS[tool]:
                     step["title"] += " · " + args["path"][:180]
                 step.update(status="failed", detail=result[0])
@@ -407,7 +455,7 @@ class Tools:
                 result = ("本轮已结束", None, False)
                 if step.get("blocked"):
                     step.update(status="skipped", detail="监督已拦截")
-                else:
+                elif not step.get("automatic") and not step.get("change"):
                     step.update(status="failed", detail="已停止")
             await self.batch.flush(m, True)
         finally:
@@ -419,7 +467,7 @@ class Tools:
         store = self.batch.store
         if tool == "swarm_progress":
             detail = args["summary"].strip()
-            text = "监督人已核对通过，可以继续下一步。"
+            text = "公开进度已记录，可继续下一步。"
         elif tool == "swarm_load_skill":
             skill = person["_skills"].get(args["name"])
             if not skill:

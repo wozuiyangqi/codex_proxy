@@ -8,6 +8,17 @@ export type Room = {
   busy: boolean
 }
 export type Output = 'auto' | 'inline' | 'word'
+export type Stage = 'progress' | 'write' | 'test' | 'final'
+export type Policy = 'block' | 'notify' | 'confirm'
+export type Rule = {
+  supervisor: number
+  executor: number
+  stages: Stage[]
+  policy: Policy
+  code: boolean
+  focus: string
+}
+export type Supervision = { revision: number; rules: Rule[]; needs_review: boolean }
 export type Question = { member: number | null; name: string; text: string }
 export type Report = {
   output: Output
@@ -33,6 +44,9 @@ export type Step = {
   time: number
   kind: 'agent' | 'skill' | 'tool' | 'supervision'
   executor?: string
+  target?: number
+  policy?: Policy
+  code?: boolean
   source?: number
   number?: number
   decision?: 'pass' | 'correct' | 'pause'
@@ -86,7 +100,7 @@ export type Message = {
   role: string
   avatar: number
   content: string
-  status: 'queued' | 'running' | 'done' | 'stopped' | 'failed'
+  status: 'queued' | 'running' | 'done' | 'stopped' | 'failed' | 'skipped'
   detail: string
   created: number
   model: string

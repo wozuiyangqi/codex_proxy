@@ -19,8 +19,21 @@ ASSETS = Path(__file__).resolve().parents[1]
 ROOT = Path(os.environ.get("SWARM_DATA_DIR", ASSETS)).resolve()
 # Additional tables are additive. Both storage engines also accept the old snapshot.
 EXTENSIONS = (
+    """CREATE TABLE IF NOT EXISTS swarm_rounds (
+        room BIGINT NOT NULL, batch CHAR(36) NOT NULL, revision BIGINT NOT NULL,
+        snapshot MEDIUMTEXT NOT NULL, PRIMARY KEY(room,batch))""",
+    """CREATE TABLE IF NOT EXISTS swarm_attempts (
+        room BIGINT NOT NULL, batch CHAR(36) NOT NULL, revision BIGINT NOT NULL,
+        member BIGINT NOT NULL, msg BIGINT NOT NULL UNIQUE,
+        PRIMARY KEY(room,batch,revision,member))""",
+    """CREATE TABLE IF NOT EXISTS swarm_retry_requests (
+        room BIGINT NOT NULL, batch CHAR(36) NOT NULL, request_id CHAR(36) NOT NULL,
+        revision BIGINT NOT NULL, selection TEXT NOT NULL, previous_report MEDIUMTEXT NOT NULL,
+        PRIMARY KEY(room,batch,request_id), UNIQUE(room,batch,revision))""",
     """CREATE TABLE IF NOT EXISTS swarm_preferences (
         user_id BIGINT PRIMARY KEY, config TEXT NOT NULL)""",
+    """CREATE TABLE IF NOT EXISTS swarm_supervision (
+        room BIGINT PRIMARY KEY, revision BIGINT NOT NULL, config MEDIUMTEXT NOT NULL)""",
     """CREATE TABLE IF NOT EXISTS swarm_bindings (
         member_id BIGINT PRIMARY KEY, config TEXT NOT NULL)""",
     """CREATE TABLE IF NOT EXISTS swarm_projects (
@@ -144,6 +157,7 @@ class Store:
                 for table, column in (
                     ("swarm_uploads", "room,msg"),
                     ("swarm_uploads", "created"),
+                    ("swarm_actions", "room,msg"),
                     ("swarm_changes", "room,change_id"),
                     ("swarm_changes", "target,status,change_id"),
                 ):
@@ -178,6 +192,10 @@ class Store:
                         "UPDATE swarm_traces SET steps=%s WHERE msg=%s",
                         (encode(steps), trace["msg"]),
                     )
+                await cur.execute(
+                    "UPDATE messages SET status='interrupted', detail='服务已重启' "
+                    "WHERE status IN ('queued','running') AND id IN (SELECT msg FROM swarm_attempts)"
+                )
                 await cur.execute(
                     "UPDATE messages SET status='stopped', detail='服务已重启' "
                     "WHERE status IN ('queued','running')"
@@ -327,6 +345,28 @@ class Store:
         rows = await self.all("SELECT config FROM swarm_projects WHERE room=%s", (room,))
         return json.loads(rows[0]["config"]) if rows else None
 
+    async def supervision(self, room):
+        rows = await self.all(
+            "SELECT revision,config FROM swarm_supervision WHERE room=%s", (room,)
+        )
+        if not rows:
+            return dict(revision=0, rules=[], needs_review=False)
+        return dict(revision=rows[0]["revision"], **json.loads(rows[0]["config"]))
+
+    @staticmethod
+    async def prune_supervision(cur, room, member):
+        await cur.execute("SELECT config FROM swarm_supervision WHERE room=%s FOR UPDATE", (room,))
+        if saved := await cur.fetchone():
+            rules = json.loads(saved["config"])["rules"]
+            kept = [r for r in rules if member not in (r["supervisor"], r["executor"])]
+            if len(kept) != len(rules):
+                await cur.execute(
+                    "UPDATE swarm_supervision SET revision=revision+1,config=%s WHERE room=%s",
+                    (encode(dict(rules=kept, needs_review=True)), room),
+                )
+                return True
+        return False
+
     async def change_workspace(self, room, project):
         async with self.transaction() as cur:
             await cur.execute("DELETE FROM swarm_projects WHERE room=%s", (room,))
@@ -404,8 +444,37 @@ class Store:
                 lookup[t["msg"]]["steps"] = json.loads(t["steps"])
         return rows[::-1]
 
-    async def insert(self, rows):
+    async def insert(self, rows, *, snapshot=None, retry=None):
         async with self.transaction() as cur:
+            key = (rows[0]["room"], rows[0]["batch"])
+            # Take the exclusive room lock before the child FK takes a shared lock.
+            # Concurrent appends must never both upgrade an existing shared lock.
+            await cur.execute("UPDATE rooms SET updated=%s WHERE id=%s", (now(), key[0]))
+            revision = 1
+            if snapshot is not None:
+                await cur.execute(
+                    "INSERT INTO swarm_rounds(room,batch,revision,snapshot) VALUES (%s,%s,1,%s)",
+                    (*key, encode(snapshot)),
+                )
+            if retry:
+                request_id, revision, selection, plan = retry
+                await cur.execute(
+                    "UPDATE swarm_rounds SET revision=%s WHERE room=%s AND batch=%s AND revision=%s",
+                    (revision, *key, revision - 1),
+                )
+                if cur.rowcount != 1:
+                    raise UploadConflict
+                await cur.execute(
+                    "INSERT INTO swarm_retry_requests(room,batch,request_id,revision,selection,previous_report) "
+                    "SELECT room,batch,%s,%s,%s,info FROM swarm_reports WHERE room=%s AND batch=%s",
+                    (request_id, revision, selection, *key),
+                )
+                if cur.rowcount != 1:
+                    raise UploadConflict
+                await cur.execute(
+                    "UPDATE swarm_reports SET info=%s WHERE room=%s AND batch=%s",
+                    (encode(plan), *key),
+                )
             for m in rows:
                 await cur.execute(
                     """INSERT INTO messages
@@ -415,6 +484,11 @@ class Store:
                     {k: v for k, v in m.items() if k not in ("steps", "attachments", "report")},
                 )
                 m["id"] = cur.lastrowid
+                if (snapshot is not None or retry) and m["step"] == 1:
+                    await cur.execute(
+                        "INSERT INTO swarm_attempts(room,batch,revision,member,msg) VALUES (%s,%s,%s,%s,%s)",
+                        (*key, revision, m["member"], m["id"]),
+                    )
                 if m.get("report"):
                     await cur.execute(
                         "INSERT INTO swarm_reports(room,batch,info) VALUES (%s,%s,%s)",
@@ -427,10 +501,19 @@ class Store:
                     )
                     if cur.rowcount != 1:
                         raise UploadConflict
-            await cur.execute("UPDATE rooms SET updated=%s WHERE id=%s", (now(), rows[0]["room"]))
 
     async def save(self, m):
         async with self.transaction() as cur:
+            if m["step"] == 1:
+                await cur.execute(
+                    "SELECT m.status,a.revision,r.revision AS current_revision FROM messages m "
+                    "JOIN swarm_attempts a ON a.msg=m.id JOIN swarm_rounds r "
+                    "ON r.room=a.room AND r.batch=a.batch WHERE m.id=%s FOR UPDATE", (m["id"],)
+                )
+                attempt = await cur.fetchone()
+                if attempt and (attempt["status"] not in ("queued", "running")
+                                or attempt["revision"] != attempt["current_revision"]):
+                    return False
             await cur.execute(
                 """UPDATE messages SET content=%(content)s, status=%(status)s, detail=%(detail)s,
                             model=%(model)s,thread_id=%(thread_id)s,turn_id=%(turn_id)s,chunks=%(chunks)s

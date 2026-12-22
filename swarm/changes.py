@@ -12,6 +12,43 @@ from .db import OWNER, encode, now
 
 logger = logging.getLogger(__name__)
 PAGE_SIZE = 40
+ACTION_LABELS = {
+    "pending": "待审批，未写入",
+    "expired": "已过期，未写入",
+    "rejected": "已拒绝，未写入",
+    "failed": "执行失败，请核对当前文件",
+    "interrupted": "执行中断，请核对当前文件",
+    "running": "正在执行，尚无写入回执",
+    "approved": "曾批准执行，仍需确认当前文件",
+}
+
+
+async def recent_actions(store, room, project):
+    """Return just paths and states, never draft bodies, local roots or test output."""
+    if not project or await store.workspace(room) != project:
+        return {}
+    paths = "JSON_EXTRACT(a.data,'$.path')"
+    if not store.file:
+        paths = f"JSON_UNQUOTE({paths})"
+    rows = await store.all(
+        f"SELECT a.status, {paths} AS filename, JSON_EXTRACT(a.data,'$.project') AS binding "
+        "FROM swarm_actions a JOIN rooms r ON r.id=a.room "
+        "WHERE a.room=%s AND r.owner_id=%s ORDER BY a.msg DESC LIMIT 64",
+        (room, OWNER),
+    )
+    notes = {}
+    for row in rows:
+        path = row["filename"]
+        if not path or not row["binding"] or row["status"] not in ACTION_LABELS:
+            continue
+        if json.loads(row["binding"]) != project:
+            continue
+        try:
+            workspace.writable(path)
+        except ValueError:
+            continue
+        notes.setdefault(path, ACTION_LABELS[row["status"]])
+    return notes
 
 
 def target_key(project, path):

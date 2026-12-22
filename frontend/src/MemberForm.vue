@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, reactive, ref } from 'vue'
-import { Check, Trash2, X } from 'lucide-vue-next'
+import { Check, ShieldCheck, Trash2, X } from 'lucide-vue-next'
 import type { Account, Member, Catalog } from './types'
 import Avatar from './Avatar.vue'
 
@@ -12,7 +12,12 @@ const props = defineProps<{
   workspace: string
   owner: boolean
 }>()
-const emit = defineEmits<{ close: []; save: [member: Member]; remove: [member: Member] }>()
+const emit = defineEmits<{
+  close: []
+  supervise: [id: number]
+  save: [member: Member]
+  remove: [member: Member]
+}>()
 const who = reactive<Member>(
   props.person
     ? { ...props.person, skills: [...props.person.skills] }
@@ -201,6 +206,16 @@ function preset(i: number) {
         ><input type="checkbox" v-model="who.tests" />允许申请隔离测试，每次运行前确认</label
       >
     </div>
+    <button
+      v-if="person && who.id"
+      type="button"
+      class="plain relation-link"
+      :disabled="JSON.stringify(who) !== JSON.stringify(person)"
+      :title="JSON.stringify(who) !== JSON.stringify(person) ? '请先保存成员修改' : '设置本成员监督谁'"
+      @click="emit('supervise', who.id)"
+    >
+      <ShieldCheck :size="16" />设置{{ person.name }}的监督关系
+    </button>
     <div class="modal-foot">
       <button v-if="who.id" type="button" class="warn plain" @click="confirmRemove = true">
         <Trash2 :size="15" />移出群聊
@@ -214,6 +229,10 @@ function preset(i: number) {
 </template>
 
 <style scoped>
+.relation-link {
+  margin-top: 16px;
+  color: var(--accent);
+}
 .binding-block {
   border-top: 1px solid var(--line);
   margin-top: 16px;

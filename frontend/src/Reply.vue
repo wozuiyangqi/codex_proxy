@@ -120,9 +120,9 @@ async function copy() {
           class="plain"
           v-if="m.status === 'running' || m.status === 'queued'"
           @click="$emit('stop')"
-          :aria-label="m.step >= 4 ? '停止监督与执行' : '停止' + m.name"
+          :aria-label="m.step === 4 ? '停止' + m.name + '的监督及依赖执行' : '停止' + m.name"
         >
-          <Square :size="12" />{{ m.step >= 4 ? '停止本轮' : '停止' }}
+          <Square :size="12" />{{ m.step === 4 ? '停止监督' : m.step >= 5 ? '停止该成员' : '停止' }}
         </button>
       </div>
       <Execution

@@ -82,7 +82,11 @@ def decision(plan, rows):
     sizes = [len(m["content"].strip()) for m in rows if delivered(m) and m["content"].strip()]
     # A rejected attempt is audit history, not a failed delivery after a successful retry.
     if any(r["step"] == 4 for r in rows):
-        partial = not any(r["step"] in (5, 6) and delivered(r) for r in rows)
+        executors = {r["member"] for r in rows if r["step"] in (5, 6)}
+        completed = {r["member"] for r in rows if r["step"] in (5, 6) and delivered(r)}
+        partial = not completed or completed != executors or any(
+            r["step"] == 4 and r["status"] != "done" for r in rows
+        )
     else:
         partial = any(r["status"] != "done" for r in rows)
     need = bool(sizes) and (
@@ -121,10 +125,30 @@ def save_doc(path, rows):
     return len(payload)
 
 
+def latest(rows, info):
+    if info.get("revision", 1) == 1:
+        return rows
+    members = {r["member"]: r for r in rows if r["step"] == 1}
+    return [rows[0], *members.values()]
+
+
+def version_path(store, room, batch, info):
+    path = output_path(store, room, batch)
+    revision = info.get("revision", 1)
+    return path if revision == 1 else path.with_stem(f"{path.stem}-v{revision}")
+
+
 async def finish(job):
     user = job.rows[0]
     store = job.store
-    info = decision(job.report, job.rows)
+    rows = job.rows
+    if job.report.get("revision", 1) > 1:
+        saved = await store.all(
+            "SELECT * FROM messages WHERE room=%s AND batch=%s ORDER BY id", (job.room, job.batch)
+        )
+        rows = latest(saved, job.report)
+        rows[0] = user
+    info = decision(job.report, rows)
 
     async def publish():
         user["report"] = info.copy()
@@ -138,7 +162,7 @@ async def finish(job):
         await publish()
         try:
             info["size"] = await asyncio.to_thread(
-                save_doc, output_path(store, job.room, job.batch), job.rows
+                save_doc, version_path(store, job.room, job.batch, info), rows
             )
             info["status"] = "ready"
         except Exception:
@@ -157,7 +181,9 @@ async def materialize(store, room, batch):
     )
     if not rows or rows[0]["step"] or any(r["status"] in ("running", "queued") for r in rows):
         raise ValueError("本轮不存在或仍在回复")
-    path = output_path(store, room, batch)
+    plan = json.loads(result[0]["info"]) if result else {}
+    rows = latest(rows, plan)
+    path = version_path(store, room, batch, plan)
     if not result or json.loads(result[0]["info"])["status"] != "ready" or not path.is_file():
         files = await store.all(
             "SELECT info FROM swarm_uploads WHERE room=%s AND msg=%s ORDER BY created",
@@ -178,8 +204,8 @@ async def materialize(store, room, batch):
                 status="ready", size=size, questions=followups(rows)
             )
             await store.execute(
-                "UPDATE swarm_reports SET info=%s WHERE room=%s AND batch=%s",
-                (encode(info), room, batch),
+                "UPDATE swarm_reports SET info=%s WHERE room=%s AND batch=%s AND info=%s",
+                (encode(info), room, batch, result[0]["info"]),
             )
     return path
 
@@ -198,7 +224,7 @@ async def recover(store):
         rows = await store.all(
             "SELECT * FROM messages WHERE room=%s AND batch=%s ORDER BY id", (room, batch)
         )
-        info = decision(plan, rows)
+        info = decision(plan, latest(rows, plan))
         if info["status"] == "preparing":
             try:
                 await materialize(store, room, batch)
@@ -426,8 +452,13 @@ def render(rows):
             check = next(iter(m.get("steps", [])), {})
             if check.get("decision") != "pass":
                 label = "纠偏" if check.get("decision") == "correct" else "暂停"
+                if check.get("policy") == "notify":
+                    label = "提醒"
+                elif check.get("policy") == "confirm":
+                    label = "待裁决"
+                recipient = " → " + check["executor"] if check.get("executor") else ""
                 doc.add_paragraph(
-                    safe_text(f"{m['name']} · {label}　" + (m["content"] or m["detail"]))
+                    safe_text(f"{m['name']}{recipient} · {label}　" + (m["content"] or m["detail"]))
                 )
             continue
         if m["step"] in (5, 6) and not delivered(m):

@@ -105,9 +105,12 @@ def read(project, path, *, offset=0, start_line=None, end_line=None):
     begin = None
     first_byte = 0
     last_line = 0
+    total_lines = 0
 
     def collect(chunk, chars, byte, line, breaks):
-        nonlocal remaining, begin, first_byte, last_line
+        nonlocal remaining, begin, first_byte, last_line, total_lines
+        if chunk:
+            total_lines = line + breaks - int(chunk.endswith("\n"))
         if not remaining:
             return
         if by_line:
@@ -133,9 +136,9 @@ def read(project, path, *, offset=0, start_line=None, end_line=None):
     with workspace.directory(project, folder) as parent, opened(parent, name) as handle:
         version, total = scan(handle, collect)
     if not by_line and offset > total:
-        raise ValueError("起始位置无效")
+        raise ValueError(f"起始位置无效，文件共 {total} 字，可从 offset=0 重新读取")
     if by_line and begin is None:
-        raise ValueError("请求的行不存在，文件为空或已到末尾")
+        raise ValueError(f"请求的行不存在，文件共 {total_lines} 行，已到末尾")
     raw = "".join(parts)
     end = (begin or 0) + len(raw)
     spans = [(first_byte, first_byte + len(raw.encode()))] if raw else []
@@ -145,6 +148,9 @@ def read(project, path, *, offset=0, start_line=None, end_line=None):
             for n, value in enumerate(raw.removesuffix("\n").split("\n"), start_line)
         )
         detail = f"第 {start_line}–{last_line} 行"
+        if end == total and end_line > last_line:
+            detail += f" · 已到末尾，共 {total_lines} 行"
+            text += f"\n[已到末尾，共 {total_lines} 行]"
         if remaining == 0 and end < total and (last_line < end_line or not raw.endswith("\n")):
             text += f"\n[已截取 18000 字，继续用 swarm_read_file，offset={end}]"
         return Reading(text, detail, version, spans)

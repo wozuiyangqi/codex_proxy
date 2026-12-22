@@ -1,6 +1,7 @@
 """Loopback-only UI and API. Run one worker; accounts stay in Codex."""
 
 import asyncio
+import json
 import logging
 import re
 from contextlib import asynccontextmanager, suppress
@@ -21,6 +22,7 @@ from .codex import MAX_NATIVE, Codex
 from .db import ASSETS, BINDING, DuplicateKey, Store, UploadConflict, encode, now
 from .engine import Batch, failure, history_text
 from .scenarios import SCENARIOS
+from .supervision import Rule, validate_rules
 
 logger = logging.getLogger(__name__)
 store = Store()
@@ -143,8 +145,22 @@ class Question(Preferences):
     output: Literal["auto", "inline", "word"] = "auto"
     mode: Literal["parallel", "review", "debate", "native", "supervise"] = "parallel"
     supervisor_id: int | None = Field(default=None, gt=0, strict=True)
+    rules: list[Rule] | None = Field(default=None, min_length=1, max_length=90)
+    supervision_revision: int | None = Field(default=None, ge=0, strict=True)
     members: list[int] = Field(default_factory=list, max_length=50)
     native_count: int = Field(default=3, ge=1, le=MAX_NATIVE)
+
+
+class SupervisionSettings(Input):
+    revision: int = Field(ge=0, strict=True)
+    rules: list[Rule] = Field(max_length=90)
+
+
+def checked_graph(rules, people, *, exact=True):
+    try:
+        return [r.model_dump() for r in validate_rules(rules, people, exact=exact)]
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
 
 
 async def check_room(rid: int, user: Current, request: Request):
@@ -244,8 +260,48 @@ async def get_room(user: Owner, rid: int):
         rows = list(by_id.values())
     project = await store.workspace(rid)
     return dict(
-        members=members, messages=rows, busy=bool(job), workspace=project["path"] if project else ""
+        members=members,
+        messages=rows,
+        busy=bool(job),
+        workspace=project["path"] if project else "",
+        supervision=await store.supervision(rid),
     )
+
+
+@app.get("/api/rooms/{rid}/supervision")
+async def get_supervision(user: Owner, rid: int):
+    return await store.supervision(rid)
+
+
+@app.put("/api/rooms/{rid}/supervision")
+async def save_supervision(user: Owner, rid: int, data: SupervisionSettings):
+    async with mutate:
+        if rid in jobs:
+            raise HTTPException(409, "请等本轮结束再修改监督关系")
+        rules = (
+            checked_graph(data.rules, await store.members(rid), exact=False) if data.rules else []
+        )
+        config = dict(rules=rules, needs_review=False)
+        async with store.transaction() as cur:
+            await cur.execute(
+                "SELECT revision FROM swarm_supervision WHERE room=%s FOR UPDATE", (rid,)
+            )
+            row = await cur.fetchone()
+            if data.revision != (row["revision"] if row else 0):
+                raise HTTPException(409, "监督关系已变化，请重新打开设置")
+            if row:
+                await cur.execute(
+                    "UPDATE swarm_supervision SET revision=revision+1,config=%s WHERE room=%s",
+                    (encode(config), rid),
+                )
+            else:
+                await cur.execute(
+                    "INSERT INTO swarm_supervision(room,revision,config) VALUES(%s,1,%s)",
+                    (rid, encode(config)),
+                )
+        saved = dict(revision=data.revision + 1, **config)
+        send(user.id, rid, {"type": "supervision", "data": saved})
+        return saved
 
 
 @app.get("/api/rooms/{rid}/history")
@@ -313,9 +369,11 @@ async def edit_person(user: Owner, rid: int, mid: int, data: Person):
 @app.delete("/api/rooms/{rid}/members/{mid}")
 async def remove_person(user: Owner, rid: int, mid: int):
     async with mutate, store.change_lock:
+        pruned = False
         async with store.transaction() as cur:
             await cur.execute("DELETE FROM members WHERE room=%s AND id=%s", (rid, mid))
             if cur.rowcount:
+                pruned = await store.prune_supervision(cur, rid, mid)
                 await cur.execute("DELETE FROM swarm_bindings WHERE member_id=%s", (mid,))
                 await cur.execute(
                     "UPDATE swarm_actions SET status='expired' WHERE member_id=%s AND room=%s AND status='pending'",
@@ -323,6 +381,8 @@ async def remove_person(user: Owner, rid: int, mid: int):
                 )
         if job := jobs.get(rid):
             await job.remove(member=mid)
+        if pruned:
+            send(user.id, rid, {"type": "supervision", "data": await store.supervision(rid)})
         send(user.id, rid, {"type": "members", "data": await store.members(rid)})
         return {"ok": True}
 
@@ -350,9 +410,21 @@ async def ask(user: Owner, rid: int, data: Question, request: Request):
         people = await store.members(rid)
         selected = set(data.members)
         if data.mode == "supervise":
-            if len(data.members) != 2 or len(selected) != 2 or data.supervisor_id not in selected:
+            if data.rules is not None:
+                if data.supervisor_id is not None or len(data.members) != len(selected):
+                    raise HTTPException(422, "请使用唯一的成员与监督关系")
+            elif (
+                data.supervision_revision is not None
+                or len(data.members) != 2
+                or len(selected) != 2
+                or data.supervisor_id not in selected
+            ):
                 raise HTTPException(422, "请选择两位不同的成员担任监督人和执行人")
-        elif data.supervisor_id is not None:
+        elif (
+            data.supervisor_id is not None
+            or data.rules is not None
+            or data.supervision_revision is not None
+        ):
             raise HTTPException(422, "只有实时监督模式可以指定监督人")
         if data.mode == "native" and len(selected) > MAX_NATIVE:
             raise HTTPException(422, f"原生蜂群一次最多点名 {MAX_NATIVE} 位成员")
@@ -362,13 +434,24 @@ async def ask(user: Owner, rid: int, data: Question, request: Request):
             people = [p for p in people if p["id"] in selected]
             if not people or len(people) != len(selected):
                 raise HTTPException(409, "请重新选择发言成员")
-            if data.mode == "supervise":
+            if data.mode == "supervise" and data.rules is None:
                 people.sort(key=lambda p: p["id"] != data.supervisor_id)
+            if data.rules is not None:
+                rules = checked_graph(data.rules, people)
+                if data.supervision_revision is not None:
+                    saved = await store.supervision(rid)
+                    if (
+                        saved["revision"] != data.supervision_revision
+                        or saved["needs_review"]
+                        or (saved["revision"] and saved["rules"] != rules)
+                    ):
+                        raise HTTPException(409, "监督关系已变更，请核对后再发送")
             if data.mode in ("debate", "review") and len(people) < 2:
                 raise HTTPException(422, "此模式至少需要两位成员")
         if not data.text and not data.attachments:
             raise HTTPException(422, "请输入问题或选择附件")
         attachments = await files.selected_files(store, rid, data.attachments)
+        roster = {str(p["id"]): encode(p) for p in people} if data.mode == "parallel" else {}
         project = await catalog.bind(store, user.id, rid, people)
         context = history_text(await store.history(rid, limit=60, completed=True))
         if scenario := request.state.scenario:
@@ -385,6 +468,14 @@ async def ask(user: Owner, rid: int, data: Question, request: Request):
             data.native_count,
         )
         job.batch = request_id
+        if job.supervision:
+            job.supervision.rules=data.rules
+        if data.mode == "parallel":
+            job.snapshot = dict(
+                roster=roster, context=context, limit=data.limit, attachments=data.attachments,
+                workspace=await store.workspace(rid),
+                profiles={str(p["id"]): p["_profile"].revision for p in people if p.get("_profile")},
+            )
         job.project = project
         job.files = attachments
         job.output = data.output
@@ -399,6 +490,124 @@ async def ask(user: Owner, rid: int, data: Question, request: Request):
         job.task = asyncio.create_task(job.run(gate))
         job.task.add_done_callback(lambda task: finished(job, task))
         return {"batch": request_id}
+
+
+class Retry(Input):
+    request_id: UUID
+    revision: int = Field(ge=1, strict=True)
+    members: list[Annotated[int, Field(gt=0, strict=True)]] = Field(min_length=1, max_length=50)
+
+
+@app.get("/api/rooms/{rid}/batches/{batch}/reports/{revision}")
+async def batch_report(user: Owner, rid: int, batch: UUID, revision: int):
+    if not 1 <= revision < 2**63:
+        raise HTTPException(404, "报告版本不存在")
+    key = (rid, str(batch))
+    records = await store.all(
+        "SELECT s.info FROM swarm_rounds r JOIN swarm_reports s "
+        "ON s.room=r.room AND s.batch=r.batch "
+        "WHERE r.room=%s AND r.batch=%s AND r.revision=%s "
+        "UNION ALL SELECT previous_report AS info FROM swarm_retry_requests "
+        "WHERE room=%s AND batch=%s AND revision-1=%s",
+        (*key, revision, *key, revision),
+    )
+    if not records:
+        raise HTTPException(404, "报告版本不存在")
+    rows = await store.all(
+        "SELECT m.id,m.member,m.name,m.status,m.content,m.detail FROM swarm_attempts a "
+        "JOIN messages m ON m.id=a.msg AND m.room=a.room AND m.batch=a.batch "
+        "WHERE a.room=%s AND a.batch=%s AND a.revision<=%s ORDER BY a.revision,m.id",
+        (*key, revision),
+    )
+    latest = {row["member"]: row for row in rows}
+    if not latest or any(row["status"] in ("running", "queued") for row in latest.values()):
+        raise HTTPException(409, "报告尚未完成")
+    return dict(batch=key[1], revision=revision, report=json.loads(records[0]["info"]),
+                answers=list(latest.values()))
+
+
+@app.post("/api/rooms/{rid}/batches/{batch}/retry")
+async def retry_batch(user: Owner, rid: int, batch: UUID, data: Retry):
+    key = (rid, str(batch))
+    token = str(data.request_id)
+    selected = set(data.members)
+    if len(selected) != len(data.members):
+        raise HTTPException(422, "成员重复")
+    selection = encode(sorted(selected))
+    revision = data.revision + 1
+    result = dict(batch=key[1], revision=revision, members=sorted(selected))
+    async with mutate:
+        seen = await store.all(
+            "SELECT revision,selection FROM swarm_retry_requests WHERE room=%s AND batch=%s AND request_id=%s",
+            (*key, token),
+        )
+        if seen:
+            if seen[0]["revision"] != revision or seen[0]["selection"] != selection:
+                raise HTTPException(409, "请求编号已用于其他参数")
+            return result
+        if rid in jobs:
+            raise HTTPException(409, "本群仍在回复")
+        rounds = await store.all(
+            "SELECT r.revision,r.snapshot,s.info FROM swarm_rounds r JOIN swarm_reports s "
+            "ON s.room=r.room AND s.batch=r.batch WHERE r.room=%s AND r.batch=%s", key,
+        )
+        if not rounds:
+            raise HTTPException(404, "未找到可重试的并行轮次")
+        record = rounds[0]
+        if record["revision"] != data.revision:
+            raise HTTPException(409, "轮次版本已变化")
+        snap = json.loads(record["snapshot"])
+        plan = json.loads(record["info"])
+        rows = await store.all(
+            "SELECT * FROM messages WHERE room=%s AND batch=%s ORDER BY id", key,
+        )
+        states = {m["member"]: m["status"] for m in rows if m["step"] == 1}
+        if not rows or rows[0]["step"] or any(states.get(i) not in ("failed", "interrupted") for i in selected):
+            raise HTTPException(409, "仅能重试失败或中断的成员")
+        people = [p for p in await store.members(rid) if p["id"] in selected]
+        if len(people) != len(selected) or any(
+            json.loads(snap["roster"].get(str(p["id"]), "null")) != p for p in people
+        ) or await store.workspace(rid) != snap["workspace"]:
+            raise HTTPException(409, "成员或项目配置已变化")
+        project = await catalog.bind(store, user.id, rid, people)
+        for p in people:
+            profile = p.get("_profile")
+            if (profile.revision if profile else None) != snap["profiles"].get(str(p["id"])):
+                raise HTTPException(409, "成员指令已变化")
+        uploads = await store.all(
+            "SELECT file_id,info FROM swarm_uploads WHERE room=%s AND msg=%s", (rid, rows[0]["id"]),
+        )
+        by_id = {u["file_id"]: json.loads(u["info"]) for u in uploads}
+        if set(by_id) != set(snap["attachments"]):
+            raise HTTPException(409, "原附件不可用")
+        try:
+            async with Codex() as client:
+                rate = (await client.rpc("account/rateLimits/read", {}, timeout=7))["rateLimits"]
+            usage = [rate[k]["usedPercent"] for k in ("primary", "secondary") if rate.get(k)]
+            if not usage or not all(isinstance(x, (int, float)) for x in usage):
+                raise ValueError
+        except Exception as exc:
+            raise HTTPException(503, "无法核实额度") from exc
+        if max(usage) >= 100:
+            raise HTTPException(429, "可用额度不足")
+        prefs = await preferences(user)
+        limit = min(snap["limit"], prefs.limit) if prefs else snap["limit"]
+        job = Batch(store, partial(send, user.id), rid, "parallel", rows[0]["content"],
+                    people, snap["context"], limit)
+        job.batch = key[1]
+        job.project = project
+        job.files = [by_id[i] for i in snap["attachments"]]
+        job.report = reports.plan(job.question, "parallel", len(states), job.files,
+                                  plan["output"], plan["single"], plan["total"])
+        try:
+            await job.prepare_retry(rows[0], token, revision, selection)
+        except UploadConflict as exc:
+            raise HTTPException(409, "轮次版本已变化") from exc
+        jobs[rid] = job
+        send(user.id, rid, {"type": "busy", "data": True})
+        job.task = asyncio.create_task(job.run(gate))
+        job.task.add_done_callback(lambda task: finished(job, task))
+        return result
 
 
 @app.post("/api/rooms/{rid}/stop")

@@ -1502,60 +1502,109 @@ main {
   }
 }
 
-.pairing {
+dialog.graph {
+  width: min(1050px, 96vw);
+  max-height: 94dvh;
+}
+.review-strip {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
-  align-items: center;
   gap: 6px;
+  margin-bottom: 3px;
+  min-width: 0;
 }
-.pairing label {
+.review-strip > div {
   display: flex;
-  gap: 6px;
   align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
   font-size: 12px;
-  border-radius: 8px;
-  background: #fff1f6;
-  color: #912258;
-  padding: 5px 7px;
-  min-width: 0;
 }
-.pairing label:last-of-type {
-  background: #eef4ff;
-  color: #345887;
+.review-strip b {
+  color: #643449;
+  font-weight: 550;
 }
-.pairing span {
-  flex: none;
-  font-weight: 600;
-}
-.pairing select {
-  flex: 1;
-  min-width: 0;
-  padding: 1px;
+.open-review {
+  border-radius: 9px;
+  padding: 6px 9px;
+  background: #fff0f6;
+  color: #a62060;
   font-size: 13px;
-  cursor: pointer;
-  color: #303236;
+  font-weight: 550;
+}
+.open-review:hover {
+  background: #ffe2ef;
+}
+.review-strip small {
+  display: block;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
   text-overflow: ellipsis;
-  background: transparent;
-  border: 0;
+  color: #625861;
 }
-.pairing small {
-  grid-column: 1 / -1;
-  color: #696d69;
+.review-strip small.warning {
+  color: #984622;
+  white-space: normal;
+}
+.wait-info {
+  color: var(--muted);
+}
+.how.review-how {
+  background: #fff3f8;
+  color: #932257;
+  margin-bottom: 6px;
+}
+.how.review-how:hover {
+  background: #ffe4f0;
+}
+@media (max-width: 650px) {
+  dialog.graph .modal-box {
+    padding: 16px 14px;
+  }
+  .review-strip > div {
+    gap: 6px;
+  }
+}
+
+dialog.graph .modal-box {
+  padding-bottom: 6px;
+}
+@media (min-width: 811px) and (max-height: 780px) {
+  dialog.graph .modal-box {
+    padding: 14px 20px 3px;
+  }
+}
+@media (max-height: 760px) {
+  .members .how {
+    margin: 0 14px 12px;
+    padding: 10px 13px;
+  }
+  .members .how .how-top {
+    margin: 0;
+  }
+}
+
+.show-checks {
+  display: flex;
+  margin: 0 0 12px 51px;
+  align-items: center;
+  gap: 7px;
+  background: #f1f8f5;
+  border-radius: 9px;
+  padding: 7px 12px;
+  font-size: 12px;
+  color: #316654;
+}
+.show-checks span {
   font-size: 11px;
+  color: #53726a;
+  margin-left: 6px;
 }
-.pairing .pair-alert {
-  color: #ae4c25;
+.show-checks[aria-expanded='true'] svg:last-child {
+  transform: rotate(180deg);
 }
-@media (max-width: 530px) {
-  .pairing label {
-    display: grid;
-    gap: 1px;
-    padding: 4px 7px;
-  }
-  .pairing select {
-    width: 100%;
-  }
-  .pairing small {
-    line-height: 1.4;
+@media (max-width: 650px) {
+  .show-checks {
+    margin-left: 0;
   }
 }
