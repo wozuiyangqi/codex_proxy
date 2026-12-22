@@ -1,7 +1,15 @@
 <script setup lang="ts">
-import { computed, reactive, ref } from 'vue'
-import { Check, ShieldCheck, Trash2, X } from 'lucide-vue-next'
-import type { Account, Member, Catalog } from './types'
+import { computed, reactive, ref, watch } from 'vue'
+import { Check, ShieldCheck, Trash2, X, Globe2, Terminal, Database } from 'lucide-vue-next'
+import type {
+  Account,
+  Member,
+  Catalog,
+  BrowserGrant,
+  DatabaseState,
+  DatabaseGrant,
+  RestrictedMode,
+} from './types'
 import Avatar from './Avatar.vue'
 
 const props = defineProps<{
@@ -10,6 +18,7 @@ const props = defineProps<{
   count: number
   catalog: Catalog
   workspace: string
+  database: DatabaseState
   owner: boolean
 }>()
 const emit = defineEmits<{
@@ -18,9 +27,16 @@ const emit = defineEmits<{
   save: [member: Member]
   remove: [member: Member]
 }>()
+const noDatabase = (): DatabaseGrant => ({ mode: 'none', name: '', port: 3306, user: '' })
 const who = reactive<Member>(
   props.person
-    ? { ...props.person, skills: [...props.person.skills] }
+    ? {
+        ...props.person,
+        skills: [...props.person.skills],
+        browser: JSON.parse(JSON.stringify(props.person.browser || {})),
+        shell: props.person.shell || 'none',
+        database: props.person.database ? { ...props.person.database } : noDatabase(),
+      }
     : {
         id: 0,
         name: '',
@@ -33,14 +49,73 @@ const who = reactive<Member>(
         skills: [],
         access: 'none',
         tests: false,
+        shell: 'none',
+        database: noDatabase(),
+        browser: { mode: 'none', window: false, sites: [], actions: [] },
       },
 )
+watch(
+  () => who.access,
+  (access) => {
+    if (access === 'none') who.shell = 'none'
+  },
+)
+const dbChoice = computed<RestrictedMode | 'keep'>({
+  get() {
+    const g = who.database,
+      link = props.database
+    if (!g || g.mode === 'none') return 'none'
+    if (!link.connected || g.name !== link.name || g.port !== link.port || g.user !== link.user)
+      return 'keep'
+    return g.mode
+  },
+  set(mode) {
+    const target = props.database
+    if (mode === 'none') who.database = noDatabase()
+    else if (target.connected && mode !== 'keep')
+      who.database = { mode, name: target.name, port: target.port, user: target.user }
+  },
+})
+if (!who.browser?.mode) who.browser = { mode: 'none', window: false, sites: [], actions: [] }
+const browser = who.browser as BrowserGrant
+const sites = ref(browser.sites.join('\n'))
+const origins = computed(() => [...new Set(sites.value.split(/[\s,，、]+/).filter(Boolean))])
+const browserIssue = computed(() => {
+  if (browser.mode === 'none') return ''
+  if (!origins.value.length || origins.value.length > 16) return '请填写 1 至 16 个授权网站'
+  for (const site of origins.value) {
+    try {
+      const u = new URL(site)
+      if (!/^https?:\/\/[^\\/?#\s]+\/?$/i.test(site) || u.username || u.password)
+        return '只填写协议、完整域名和端口，不含路径、账号或参数'
+      if (
+        ['127.0.0.1', 'localhost'].includes(u.hostname) &&
+        (!props.owner || Number(u.port) < 1024)
+      )
+        return '本机站点仅管理员可配置，请指定 1024 以上端口'
+    } catch {
+      return '请输入完整网址，如 https://example.com'
+    }
+  }
+  return browser.mode === 'auto' && !browser.actions.length ? '请勾选可自动执行的操作' : ''
+})
+function saveMember() {
+  if (browserIssue.value) return
+  const grant: BrowserGrant = {
+    mode: browser.mode,
+    sites: browser.mode === 'none' ? [] : origins.value,
+    actions: browser.mode === 'auto' ? browser.actions : [],
+    window: browser.mode !== 'none' && browser.window,
+  }
+  emit('save', { ...who, browser: grant })
+}
 const agent = computed(() => props.catalog.agents.find((p) => p.name === who.agent))
 const missing = computed(() =>
   who.skills.filter((k) => !props.catalog.skills.some((s) => s.name === k)),
 )
 const choices = computed(
-  () => props.account?.models.find((m) => (who.model ? m.id === who.model : m.default))?.efforts || [],
+  () =>
+    props.account?.models.find((m) => (who.model ? m.id === who.model : m.default))?.efforts || [],
 )
 const confirmRemove = ref(false)
 const labels: Record<string, string> = {
@@ -75,7 +150,7 @@ function preset(i: number) {
       ><button class="btn danger" @click="emit('remove', who)">确认移除</button>
     </div>
   </template>
-  <form v-else @submit.prevent="emit('save', who)">
+  <form v-else @submit.prevent="saveMember">
     <div class="presets" v-if="!who.id">
       <button type="button" class="tag" v-for="(p, i) in presets" :key="i" @click="preset(i)">
         {{ p[0] }}
@@ -126,7 +201,9 @@ function preset(i: number) {
         >推理强度<select v-model="who.effort">
           <option value="">
             {{
-              agent?.effort ? '跟随 Agent · ' + (labels[agent.effort] || agent.effort) : '跟随 Codex'
+              agent?.effort
+                ? '跟随 Agent · ' + (labels[agent.effort] || agent.effort)
+                : '跟随 Codex'
             }}
           </option>
           <option v-for="e in choices" :key="e" :value="e">{{ labels[e] || e }}</option>
@@ -194,24 +271,134 @@ function preset(i: number) {
       >
       <p>{{ workspace || '可先从群聊顶部绑定项目目录。' }}</p>
       <p v-if="who.access === 'auto' || who.access === 'develop'" class="auto-note">
-        保存后，这位成员可直接创建目录、新建或修改文本文件，无需逐次确认。修改前自动备份，可在「工作区 →
-        修改记录」回滚。
+        保存后，这位成员可直接创建目录、新建或修改文本文件，无需逐次确认。修改前自动备份，可在「工作区
+        → 修改记录」回滚。
         <strong v-if="who.access === 'develop'"
           >还可以在无网络的临时副本中直接编译 Python、运行 Python 或 Node
           测试。仅对可信项目开启。</strong
         >
-        <template v-else>不授予删除文件或运行命令的权限。</template>
+        <template v-else>删除文件不在授权范围内，受限命令需另外开启。</template>
       </p>
       <label class="check" v-if="workspace && !['none', 'develop'].includes(who.access)"
         ><input type="checkbox" v-model="who.tests" />允许申请隔离测试，每次运行前确认</label
       >
     </div>
+    <div class="permissions browser-grant" v-if="owner">
+      <label>
+        <span><Terminal :size="15" />受限 Shell</span>
+        <select
+          v-model="who.shell"
+          aria-label="受限 Shell"
+          :disabled="!workspace || who.access === 'none'"
+        >
+          <option value="none">关闭受限命令</option>
+          <option value="confirm">运行前逐次审批</option>
+          <option value="read">自动运行只读命令</option>
+        </select>
+      </label>
+      <p v-if="!workspace || who.access === 'none'">先绑定工作区，并给该成员至少只读的项目权限。</p>
+      <p v-else>
+        支持 pwd、ls、cat、head、tail、wc -l 和 grep -n。输出会发给 Codex。数据库操作另行授权。
+      </p>
+      <label>
+        <span><Database :size="15" />数据库权限</span>
+        <select
+          v-model="dbChoice"
+          aria-label="数据库权限"
+          :disabled="!database.connected && dbChoice === 'none'"
+        >
+          <option value="none">关闭数据库</option>
+          <option v-if="dbChoice === 'keep'" disabled value="keep">
+            保留原权限 · 当前未连接该目标
+          </option>
+          <template v-if="database.connected">
+            <option value="read">只读表结构、索引和行数</option>
+            <option value="confirm">允许只读，结构变更逐条审批</option>
+          </template>
+        </select>
+      </label>
+      <p v-if="database.connected">
+        当前授权目标为 {{ database.user }}@127.0.0.1:{{ database.port }}/{{ database.name }}
+      </p>
+      <p v-else>从群顶部的「数据库」连接本机 MySQL 后可授权。直接执行 SQL 可单独授权。</p>
+      <p v-if="dbChoice === 'keep'" class="auto-note">
+        原授权为 {{ who.database?.user }}@127.0.0.1:{{ who.database?.port }}/{{
+          who.database?.name
+        }}，{{
+          who.database?.mode === 'read' ? '只读' : '结构变更需审批'
+        }}。请重新连接原目标，或手动选择新授权。
+      </p>
+      <p v-if="dbChoice === 'read' || dbChoice === 'confirm'">
+        成员可以直接查询表结构、索引和行数，结果会发给 Codex。
+      </p>
+      <p v-if="dbChoice === 'confirm'" class="auto-note">
+        新建表、增加可空列或普通索引都要逐条批准。文件备份与回滚不覆盖数据库。
+      </p>
+      <p v-if="who.shell !== 'none' && (dbChoice === 'read' || dbChoice === 'confirm')">
+        可用 mysql &lt; 文件.sql 提交单条语句，同时受命令和数据库权限约束。
+      </p>
+    </div>
+    <div class="permissions browser-grant">
+      <label
+        ><span><Globe2 :size="15" />浏览器权限</span>
+        <select aria-label="浏览器权限" v-model="browser.mode">
+          <option value="none">关闭浏览器</option>
+          <option value="read">只读 · 打开、读取和截图</option>
+          <option value="confirm">交互前逐次确认</option>
+          <option value="auto">按授权自动操作</option>
+        </select>
+      </label>
+      <template v-if="browser.mode !== 'none'">
+        <label
+          >授权网站 · 每行一个
+          <textarea
+            aria-label="授权网站"
+            v-model="sites"
+            rows="2"
+            placeholder="https://example.com"
+            autocapitalize="off"
+            spellcheck="false"
+          ></textarea>
+        </label>
+        <p>仅限填写的网站，跳转域名需单独列出。{{ owner ? '本机测试站要写明端口。' : '' }}</p>
+        <template v-if="browser.mode === 'auto'">
+          <div class="auto-actions">
+            <label class="check"
+              ><input type="checkbox" v-model="browser.actions" value="click" />点击</label
+            >
+            <label class="check"
+              ><input type="checkbox" v-model="browser.actions" value="fill" />填写文本</label
+            >
+            <label class="check"
+              ><input type="checkbox" v-model="browser.actions" value="submit" />提交表单</label
+            >
+          </div>
+          <p class="auto-note">
+            选中的操作可直接执行，其他交互仍需你确认。只授权可信站点。系统会拦截识别出的支付、删除等高风险操作。
+          </p>
+        </template>
+        <label class="check"
+          ><input type="checkbox" v-model="browser.window" />显示独立 Chrome 窗口{{
+            browser.mode === 'read' ? '' : '，允许请求我手动登录'
+          }}</label
+        >
+        <p>
+          需要 Chrome、Chromium 或 Edge。每次发言独立，结束后清除会话。页面内容与成员截图会交给
+          Codex，截图保存在本群。请勿输入敏感资料。
+        </p>
+        <p class="failed" v-if="browserIssue" role="alert">{{ browserIssue }}</p>
+      </template>
+    </div>
     <button
       v-if="person && who.id"
       type="button"
       class="plain relation-link"
-      :disabled="JSON.stringify(who) !== JSON.stringify(person)"
-      :title="JSON.stringify(who) !== JSON.stringify(person) ? '请先保存成员修改' : '设置本成员监督谁'"
+      :disabled="
+        JSON.stringify(who) !== JSON.stringify(person) || sites !== browser.sites.join('\n')
+      "
+      :title="
+        JSON.stringify(who) !== JSON.stringify(person) ? '请先保存成员修改' : '设置本成员监督谁'
+      "
       @click="emit('supervise', who.id)"
     >
       <ShieldCheck :size="16" />设置{{ person.name }}的监督关系
@@ -220,8 +407,13 @@ function preset(i: number) {
       <button v-if="who.id" type="button" class="warn plain" @click="confirmRemove = true">
         <Trash2 :size="15" />移出群聊
       </button>
-      <span class="space"></span><button type="button" class="btn" @click="emit('close')">取消</button>
-      <button type="submit" class="btn dark" :disabled="!!missing.length || (!!who.agent && !agent)">
+      <span class="space"></span
+      ><button type="button" class="btn" @click="emit('close')">取消</button>
+      <button
+        type="submit"
+        class="btn dark"
+        :disabled="!!browserIssue || !!missing.length || (!!who.agent && !agent)"
+      >
         {{ who.id ? '保存' : '加入群聊' }}
       </button>
     </div>
@@ -285,5 +477,19 @@ function preset(i: number) {
   color: #8c2959;
   background: #fff1f7;
   line-height: 1.65;
+}
+.browser-grant {
+  margin-top: 15px;
+  border-top: 1px solid var(--line);
+}
+.browser-grant span,
+.auto-actions {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+.auto-actions {
+  gap: 16px;
+  flex-wrap: wrap;
 }
 </style>

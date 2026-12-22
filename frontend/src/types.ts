@@ -19,8 +19,39 @@ export type Rule = {
   focus: string
 }
 export type Supervision = { revision: number; rules: Rule[]; needs_review: boolean }
+export type Dependency = { before: number; after: number }
+export type Flow = { rules: Rule[]; dependencies: Dependency[] }
+export type Chain = {
+  mode: Mode
+  selecting?: boolean
+  why?: string
+  primary?: number
+  people: { id: number | null; name: string; role: string; avatar: number }[]
+  workers: (number | null)[]
+  rules: Pick<Rule, 'supervisor' | 'executor' | 'policy' | 'stages'>[]
+  dependencies: Dependency[]
+  limit: number
+}
+export type ExportKind = 'pptx' | 'xlsx'
+export type ExportInfo = {
+  status: 'waiting' | 'preparing' | 'ready' | 'error' | 'stopped'
+  size?: number
+  count?: number
+  title?: string
+  detail?: string
+  outline?: string[]
+}
+export type BrowserGrant = {
+  mode: 'none' | 'read' | 'confirm' | 'auto'
+  window: boolean
+  sites: string[]
+  actions: ('click' | 'fill' | 'submit')[]
+}
 export type Question = { member: number | null; name: string; text: string }
 export type Report = {
+  revision?: number
+  chain?: Chain
+  exports?: Partial<Record<ExportKind, ExportInfo>>
   output: Output
   predicted: boolean
   status: 'planning' | 'inline' | 'preparing' | 'ready' | 'error'
@@ -41,6 +72,20 @@ export type Attachment = {
   chars?: number
 }
 export type Step = {
+  tool?: string
+  command_request?: string
+  operation?: 'shell' | 'metadata' | 'ddl'
+  impact?: string
+  preview?: string
+  scope?: string
+  source_path?: string
+  approved?: boolean
+  dispatched?: boolean
+  site?: string
+  shot?: string
+  browser_request?: string
+  expires?: number
+  handoff?: 'pending' | 'active'
   time: number
   kind: 'agent' | 'skill' | 'tool' | 'supervision'
   executor?: string
@@ -72,8 +117,21 @@ export type Profile = {
   instructions?: string
   source?: string
 }
-export type Catalog = { agents: Profile[]; skills: Profile[]; editable: boolean; warnings: string[] }
+export type Catalog = {
+  agents: Profile[]
+  skills: Profile[]
+  editable: boolean
+  warnings: string[]
+}
+export type RestrictedMode = 'none' | 'read' | 'confirm'
+export type DatabaseTarget = { name: string; user: string; port: number }
+export type DatabaseState =
+  { connected: false } | (DatabaseTarget & { connected: true; version: string })
+export type DatabaseGrant = DatabaseTarget & { mode: RestrictedMode }
 export type Member = {
+  browser?: BrowserGrant
+  shell?: RestrictedMode
+  database?: DatabaseGrant
   room?: number
   agent: string
   skills: string[]
@@ -100,7 +158,7 @@ export type Message = {
   role: string
   avatar: number
   content: string
-  status: 'queued' | 'running' | 'done' | 'stopped' | 'failed' | 'skipped'
+  status: 'queued' | 'running' | 'done' | 'stopped' | 'failed' | 'skipped' | 'interrupted'
   detail: string
   created: number
   model: string
@@ -113,7 +171,7 @@ export type Account = {
   models: { id: string; label: string; default: boolean; efforts: string[] }[]
   limits: { usedPercent: number; windowDurationMins: number; resetsAt: number }[]
 }
-export type Mode = 'parallel' | 'review' | 'debate' | 'native' | 'supervise'
+export type Mode = 'auto' | 'parallel' | 'review' | 'debate' | 'native' | 'supervise' | 'workflow'
 export type User = { id: number; username: string; owner: boolean }
 export type Scenario = {
   key: string
@@ -157,6 +215,9 @@ export const api = (path: string, method = 'GET', body?: unknown) => request(pat
 export const blob = (path: string): Promise<Blob> => request(path, 'GET', undefined, true)
 export async function download(path: string, filename: string) {
   const data = await blob(path)
+  saveBlob(data, filename)
+}
+export function saveBlob(data: Blob, filename: string) {
   const url = URL.createObjectURL(data)
   const link = document.createElement('a')
   link.download = filename.replace(/[\\/:*?"<>|]/g, '_')

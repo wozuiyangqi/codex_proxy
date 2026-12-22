@@ -36,7 +36,7 @@ class Bridge:
         task = asyncio.current_task()
         self.tasks.add(task)
         try:
-            async with asyncio.timeout(55), self.limit:
+            async with asyncio.timeout(225), self.limit:
                 conn = h11.Connection(h11.SERVER)
                 request = None
                 body = bytearray()

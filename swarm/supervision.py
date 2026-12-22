@@ -7,11 +7,12 @@ review relationship has its own queue, turn IDs and cancellation boundary.
 import asyncio
 import json
 import re
+from graphlib import CycleError, TopologicalSorter
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from . import changes, patches, workspace
+from . import browser, changes, commands, patches, schema_sql, workspace
 from .capabilities import LABELS, WRITES, log_step
 from .codex import CodexError
 from .db import encode, now
@@ -21,6 +22,8 @@ MAX_CORRECTIONS = 2
 SEGMENT = 240
 REVIEW_TIMEOUT = 45
 GATED = WRITES | {
+    *commands.TOOLS,
+    *browser.INTERACT,
     "swarm_propose_file",
     "swarm_propose_patch",
     "swarm_request_test",
@@ -89,9 +92,42 @@ def parse_vote(text):
     return data["decision"], data["message"].strip()
 
 
+def auto_review(tool, args):
+    """A second model checks potential writes. Human approvals remain independent."""
+    if tool == "swarm_database":
+        return schema_sql.parse(args["sql"]).write
+    if tool == "swarm_shell":
+        cmd = commands.command(args["command"])
+        return cmd.program == "mysql" and (bool(cmd.path) or schema_sql.parse(cmd.sql).write)
+    return True
+
+
 def operation(tool, args):
     """This summary is public. Code evidence is separately authorized per reviewer."""
     label = LABELS[tool]
+    if tool in commands.TOOLS:
+        if tool == "swarm_shell":
+            cmd = commands.command(args["command"])
+            if cmd.program != "mysql":
+                return label + " · 项目只读命令 " + cmd.program
+            if cmd.path:
+                return label + " · 申请使用项目 SQL 文件，结构变更仍需用户批准"
+            sql = cmd.sql
+        else:
+            sql = args["sql"]
+        statement = schema_sql.parse(sql)
+        operation_name = {
+            "create": "申请建表",
+            "index": "申请新增普通索引",
+            "column": "申请增加可空列",
+        }.get(statement.kind)
+        return (
+            label
+            + " · "
+            + (operation_name + "，仍需用户批准" if statement.write else "只读元数据或记录数")
+        )
+    if tool in browser.INTERACT:
+        return label + (f" · 控件 {args['ref']}" if "ref" in args else "")
     if "runner" in args:
         if args["runner"] not in workspace.TESTS:
             raise ValueError("测试命令无效")
@@ -111,6 +147,34 @@ STAGES = {"公开进度": "progress", "操作前检查": "write", "测试结果"
 MAX_MEMBERS = 10
 MAX_EVIDENCE = 16000
 READABLE = {"read", "propose", "auto", "develop"}
+
+
+class Dependency(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    before: int = Field(gt=0)
+    after: int = Field(gt=0)
+
+
+def validate_dependencies(items, people):
+    roster = {p["id"] for p in people}
+    graph = TopologicalSorter()
+    seen = set()
+    result = []
+    for item in items:
+        edge = Dependency.model_validate(item)
+        pair = (edge.before, edge.after)
+        if not roster.issuperset(pair) or edge.before == edge.after:
+            raise ValueError("交接前后必须是两位不同的已选成员")
+        if pair in seen:
+            raise ValueError("同一条交接顺序不能重复")
+        seen.add(pair)
+        graph.add(edge.after, edge.before)
+        result.append(edge.model_dump())
+    try:
+        graph.prepare()
+    except CycleError as exc:
+        raise ValueError("交接顺序存在循环，请调整前后关系") from exc
+    return result
 
 
 class Rule(BaseModel):
@@ -168,26 +232,46 @@ class Supervision:
         self.votes = asyncio.Semaphore(MAX_MEMBERS)
         self.stopped = set()
         self.directions = {}
+        self.workflow = job.mode in ("auto", "workflow")
+        self.plan = ""
 
     def configure(self):
-        if self.rules is None:
+        if self.workflow:
+            self.job.dependencies = validate_dependencies(self.job.dependencies, self.job.people)
+            self.rules = (
+                validate_rules(self.rules, self.job.people, exact=False) if self.rules else []
+            )
+        elif self.rules is None:
             if len(self.job.people) != 2:
                 raise ValueError("请指定监督关系")
             a, b = self.job.people
             self.rules = [Rule(supervisor=a["id"], executor=b["id"])]
-        self.rules = validate_rules(self.rules, self.job.people)
+        if not self.workflow:
+            self.rules = validate_rules(self.rules, self.job.people)
+        linked = {m for d in self.job.dependencies for m in d.values()}
         for p in self.job.people:
             member = p["id"]
             if any(r.supervisor == member for r in self.rules):
                 self.leads[member] = p | {
+                    "shell": "none",
+                    "database": {},
+                    "browser": (browser.grant(p).model_dump() | {"mode": "read", "actions": []})
+                    if browser.allowed(p)
+                    else {},
                     "access": "read" if p.get("access") in READABLE else "none",
                     "tests": False,
                     "effort": p.get("effort") or "low",
                 }
-            if incoming := [r for r in self.rules if r.executor == member]:
-                self.lanes[member] = Lane(self, p | {"_monitored": True}, incoming)
+            incoming = [r for r in self.rules if r.executor == member]
+            if incoming or (self.workflow and (member not in self.leads or member in linked)):
+                self.lanes[member] = Lane(self, p | {"_monitored": bool(incoming)}, incoming)
 
     def summary(self):
+        if self.workflow:
+            return (
+                f"总指挥 · {len(self.lanes)} 位执行人 · {len(self.rules)} 条监督关系"
+                f" · {len(self.job.dependencies)} 条交接"
+            )
         labels = []
         for member, lead in self.leads.items():
             targets = [
@@ -264,7 +348,10 @@ class Supervision:
         try:
             async with self.slots:
                 await self.job.begin(
-                    row, self.leads[member], DIRECT + "\n本轮监督范围 " + encode(targets)
+                    row,
+                    self.leads[member],
+                    DIRECT + "\n本轮监督范围 " + encode(targets),
+                    material={"分工": self.plan} if self.plan else None,
                 )
                 await self.pump(row)
             brief = row["content"].strip()
@@ -278,12 +365,76 @@ class Supervision:
             await self.job.interrupt(row)
             await self.job.end(row, "failed", "未能获取监督方向")
 
+    async def command(self, row, prompt, material):
+        try:
+            await self.job.begin(row, {"effort": "low"}, prompt, material=material)
+            await self.pump(row)
+        finally:
+            self.discard(row["thread_id"])
+        return row["status"] == "done" and bool(row["content"].strip())
+
+    async def assign(self, row):
+        roster = {p["id"]: p["name"] for p in self.job.people}
+        graph = {
+            "执行人": [
+                {"姓名": lane.executor["name"], "职责": lane.executor["role"]}
+                for lane in self.lanes.values()
+            ],
+            "监督关系": [
+                {"监督": roster[r.supervisor], "执行": roster[r.executor], "关注": r.focus}
+                for r in self.rules
+            ],
+            "必须按顺序交接": [
+                [roster[d["before"]], roster[d["after"]]] for d in self.job.dependencies
+            ],
+        }
+        ok = await self.command(
+            row,
+            "你负责公开分工。按用户目标和预设关系，各用一句话交代每位执行人的具体分工、交付物及交接顺序。"
+            "不替成员作答，不添加或更换成员。不调用工具，不声称任务已经执行。用中文简明回答。",
+            graph,
+        )
+        if ok:
+            self.plan = row["content"][:3000]
+        return ok
+
+    async def summarize(self):
+        outcomes = []
+        for lane in self.lanes.values():
+            result = lane.worker
+            done = result and result["status"] == "done"
+            outcomes.append(
+                dict(
+                    成员=lane.executor["name"],
+                    状态=result["status"] if result else "未启动",
+                    交付=result["content"][:4500] if done else "",
+                    说明=result["detail"] if result else "未执行",
+                )
+            )
+        row = self.job.row({"name": "总指挥", "role": "汇总结论", "avatar": 5}, 3)
+        await self.job.append([row])
+        await self.command(
+            row,
+            "你负责汇总。根据已完成成员的公开交付，直接答复用户，简明列出已完成和未解决的事项。"
+            "如有暂停、失败或跳过，说明影响，不要把分工当成果，不得补造事实，不调用工具。"
+            + self.job.reply_hint,
+            {"本轮交付": outcomes},
+        )
+
     async def run(self):
         try:
             async with asyncio.TaskGroup() as tasks:
                 dispatcher = tasks.create_task(self.dispatch())
+                if self.job.mode == "workflow" and not await self.assign(self.job.rows[1]):
+                    for row in self.job.rows[2:]:
+                        await self.job.end(row, "skipped", "总指挥未完成分工")
+                    for lane in self.lanes.values():
+                        await lane.skip("总指挥未完成分工")
+                    dispatcher.cancel()
+                    return
                 for row in self.job.rows[1:]:
-                    self.directions[row["member"]] = tasks.create_task(self.direct(row))
+                    if row["step"] == 4:
+                        self.directions[row["member"]] = tasks.create_task(self.direct(row))
                 for lane in self.lanes.values():
                     lane.task = tasks.create_task(lane.run())
                 await asyncio.gather(
@@ -291,6 +442,8 @@ class Supervision:
                     *(lane.task for lane in self.lanes.values()),
                     return_exceptions=True,
                 )
+                if self.job.mode == "workflow" and not self.job.stopping:
+                    await self.summarize()
                 dispatcher.cancel()
         finally:
             for tid in list(self.queues):
@@ -306,6 +459,9 @@ class Supervision:
             None,
         )
         if not row and member is None:
+            return
+        if row and row["step"] in (3, 8):
+            self.job.cancel()
             return
         if row and row["step"] == 7:
             if row["steps"][0].get("policy") == "notify":
@@ -374,7 +530,38 @@ class Lane:
         self.threads = {}
         self.locks = {r.supervisor: asyncio.Lock() for r in rules}
 
+    async def skip(self, detail):
+        self.worker = self.job.row(self.executor, 5)
+        await self.job.append([self.worker])
+        await self.job.end(self.worker, "skipped", detail)
+
     async def run(self):
+        upstream = [
+            self.team.lanes[d["before"]]
+            for d in self.job.dependencies
+            if d["after"] == self.executor["id"]
+        ]
+        # Wait outside the concurrency slots. Cancelling a dependent must not
+        # cancel its predecessors or let a rejected attempt count as delivery.
+        if upstream:
+            await asyncio.gather(
+                *(asyncio.shield(lane.task) for lane in upstream), return_exceptions=True
+            )
+            missing = [
+                lane.executor["name"]
+                for lane in upstream
+                if lane.cancelled or not lane.worker or lane.worker["status"] != "done"
+            ]
+            if missing:
+                await self.skip("前置成员未完成交付，已跳过 · " + "、".join(missing))
+                return
+        handoff = [
+            {
+                "成员": lane.executor["name"],
+                "公开结果": lane.worker["content"][: min(16000, 40000 // len(upstream))],
+            }
+            for lane in upstream
+        ]
         for rule in self.rules:
             direction = self.team.directions[rule.supervisor]
             await asyncio.gather(asyncio.shield(direction), return_exceptions=True)
@@ -386,10 +573,8 @@ class Lane:
             if r.supervisor not in self.team.briefs or r.supervisor in self.team.stopped
         ]
         if any(r.policy != "notify" for r in unavailable):
-            if len(self.team.lanes) > 1:
-                self.worker = self.job.row(self.executor, 5)
-                await self.job.append([self.worker])
-                await self.job.end(self.worker, "skipped", "缺少所需监督方向，未启动")
+            if self.team.workflow or len(self.team.lanes) > 1:
+                await self.skip("缺少所需监督方向，未启动")
             return
         self.rules = [r for r in self.rules if r not in unavailable]
         try:
@@ -406,6 +591,15 @@ class Lane:
                         for s in row.get("steps", [])
                         if s.get("change") and s["status"] == "done"
                     ]
+                    previous.extend(
+                        "数据库变更已批准并回读，请勿重复执行"
+                        if s["status"] == "done"
+                        else "数据库变更曾尝试提交，必须先核对结构，不可重复提交"
+                        for row in self.job.rows
+                        if row["member"] == self.executor["id"]
+                        for s in row.get("steps", [])
+                        if s.get("dispatched")
+                    )
                     await self.job.append([self.worker])
                     context = encode(
                         {
@@ -423,7 +617,22 @@ class Lane:
                         }
                     )
                     try:
-                        await self.job.begin(self.worker, self.executor, EXECUTE + "\n" + context)
+                        role = (
+                            EXECUTE
+                            if self.executor.get("_monitored")
+                            else (
+                                "你是编排模式的执行人。按用户目标和本轮分工完成你负责的环节。"
+                                "结合前置成员的公开交付，报告实际结果、验证和未完成项。"
+                            )
+                        )
+                        material = (
+                            {"本轮分工": self.team.plan, "前置交付": handoff}
+                            if self.team.workflow
+                            else None
+                        )
+                        await self.job.begin(
+                            self.worker, self.executor, role + "\n" + context, material=material
+                        )
                         await self.team.pump(self.worker)
                     except CodexError, OSError, TimeoutError:
                         await self.halt("当前成员执行异常，已暂停")
@@ -446,6 +655,8 @@ class Lane:
             await self.job.interrupt(m)
 
     async def observe(self, m, event, params):
+        if self.job.mode == "auto":
+            return
         if event == "item/agentMessage/delta":
             key = params["itemId"]
         elif event == "item/completed" and params.get("item", {}).get("type") == "agentMessage":
@@ -454,7 +665,11 @@ class Lane:
             return
         await self.segments(m, key, event == "item/completed")
 
-    async def finish_segments(self, m):
+    async def finish_segments(self, m, *, final=False):
+        if self.job.mode == "auto":
+            if final and m["content"].strip():
+                await self.check("答复片段", m["content"][:8000])
+            return
         for key in self.job.streams[m["thread_id"]].items:
             if m["status"] != "running":
                 return
@@ -493,6 +708,8 @@ class Lane:
             if await self.check("公开进度", text):
                 self.progress = True
         elif tool in GATED:
+            if self.job.mode == "auto" and not auto_review(tool, args):
+                return
             if not self.progress:
                 raise ValueError("请先用 swarm_progress 公开说明计划，等监督人确认再操作")
             await self.check("操作前检查", operation(tool, args), args)
@@ -653,6 +870,19 @@ class Lane:
                     "监督重点": rule.focus,
                     "方向": direction["content"][:1500],
                 }
+                # No database identity, SQL, project code or command output goes to a
+                # supervisor via this receipt. A successful approval is per action.
+                receipts = [
+                    {
+                        "工具": s["operation"],
+                        "用户已批准本步": s.get("approved"),
+                        "状态": s["status"],
+                    }
+                    for s in worker.get("steps", [])
+                    if s.get("operation") and s["status"] != "running"
+                ]
+                if receipts:
+                    material["应用记录的操作回执"] = receipts[-8:]
                 if rule.code and evidence:
                     if len(evidence) > MAX_EVIDENCE:
                         raise ValueError("代码差异过长")

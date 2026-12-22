@@ -6,7 +6,7 @@ import secrets
 import threading
 from contextlib import asynccontextmanager, suppress
 
-from . import changes, patches, text_windows, workspace
+from . import browser, changes, commands, patches, text_windows, workspace
 from .bridge import Bridge
 from .db import encode, now
 
@@ -52,6 +52,41 @@ def patch_spec(name, description):
 
 
 TOOLS = {
+    "swarm_shell": spec(
+        "shell",
+        "仅执行项目内受限 Shell 命令。"
+        + commands.COMMANDS
+        + "另有数据库权限时可用 mysql < 文件.sql 或 mysql -e '单条 SQL'。",
+        command="string",
+    ),
+    "swarm_database": spec(
+        "database",
+        "仅限当前授权库，禁止带连接信息、跨库或多条 SQL。"
+        + commands.SQL
+        + "有审批权限时才可申请新增结构。",
+        sql="string",
+    ),
+    "swarm_browser_open": spec(
+        "browser_open",
+        "用隔离浏览器打开已授权的完整 http(s) 地址，返回文字与控件编号。",
+        url="string",
+    ),
+    "swarm_browser_read": spec(
+        "browser_read", "读取当前网页文字和最新控件编号，offset 从 0 开始。", offset="integer"
+    ),
+    "swarm_browser_screenshot": spec("browser_screenshot", "截取当前网页画面，敏感页面禁止截图。"),
+    "swarm_browser_click": spec(
+        "browser_click", "点击最新网页中的控件编号，按成员权限决定是否需确认。", ref="integer"
+    ),
+    "swarm_browser_fill": spec(
+        "browser_fill",
+        "填写最新页面中指定编号的普通文本控件，禁止密码和私密信息。",
+        ref="integer",
+        text="string",
+    ),
+    "swarm_browser_handoff": spec(
+        "browser_handoff", "需要登录或输入验证码时让用户亲自在隔离浏览器中操作，等待用户交还。"
+    ),
     "swarm_progress": spec(
         "progress",
         "实时监督专用。先公开说明准备做的第一步，每完成一个小步骤再提交一条实际进度，等待监督人确认后继续。每次 1–350 字，不含隐私或内部推理。",
@@ -127,6 +162,14 @@ TOOLS = {
     ),
 }
 LABELS = {
+    "swarm_shell": "受限 Shell",
+    "swarm_database": "MySQL 操作",
+    "swarm_browser_open": "打开网页",
+    "swarm_browser_read": "读取网页",
+    "swarm_browser_screenshot": "网页截图",
+    "swarm_browser_click": "点击控件",
+    "swarm_browser_fill": "填写表单",
+    "swarm_browser_handoff": "请求接管",
     "swarm_progress": "汇报进度",
     "swarm_load_skill": "加载技能",
     "swarm_attachment": "读取附件",
@@ -180,7 +223,8 @@ def checked_arguments(tool, raw):
 
 
 def allowed(person, files):
-    names = []
+    names = list(browser.allowed(person))
+    names.extend(commands.allowed(person))
     if person.get("_monitored"):
         names.append("swarm_progress")
     if person.get("_skills"):
@@ -202,6 +246,10 @@ def allowed(person, files):
 
 def directions(person, files):
     parts = []
+    if instruction := commands.instructions(person):
+        parts.append(instruction)
+    if instruction := browser.instructions(person):
+        parts.append(instruction)
     if person.get("skills"):
         parts.append(
             "必须先逐个调用 swarm_load_skill，按以下名称分别加载并运用所有已绑定的 Skill："
@@ -295,6 +343,8 @@ class Tools:
         self.spans = {}
         self.owners = {}
         self.checks = {}
+        self.browser = browser.Sessions(batch)
+        self.commands = commands.Controller(batch)
 
     @asynccontextmanager
     async def connect(self, client):
@@ -308,16 +358,21 @@ class Tools:
                 TOOLS[key]
                 | {
                     "annotations": {
-                        "readOnlyHint": key not in WRITES and key != "swarm_run_check",
+                        "readOnlyHint": key not in WRITES
+                        and key not in commands.TOOLS
+                        and key not in browser.INTERACT
+                        and key != "swarm_run_check",
                         "destructiveHint": key in {"swarm_write_file", "swarm_patch_file"},
-                        "openWorldHint": False,
+                        "openWorldHint": key in browser.BROWSER or key in commands.TOOLS,
                     }
                 }
                 for key in sorted(names)
             ]
             async with Bridge(specs, self.mcp) as bridge:
                 client.bridge_url = bridge.url
-                client.bridge_writes = tuple(sorted(names & WRITES))
+                client.bridge_writes = tuple(
+                    sorted(names & (WRITES | set(browser.INTERACT) | commands.TOOLS))
+                )
                 try:
                     yield
                 finally:
@@ -330,7 +385,14 @@ class Tools:
     async def route(self, params):
         answer = asyncio.get_running_loop().create_future()
         self.batch.client.events.put_nowait(("swarm/tool", dict(params, reply=answer)))
-        return await asyncio.wait_for(answer, 125 if self.batch.supervision else 42)
+        timeout = (
+            215
+            if params.get("tool") in browser.BROWSER or params.get("tool") in commands.TOOLS
+            else 125
+            if self.batch.supervision
+            else 42
+        )
+        return await asyncio.wait_for(answer, timeout)
 
     async def mcp(self, params):
         meta = params.get("_meta") or {}
@@ -465,6 +527,13 @@ class Tools:
     async def execute(self, m, person, tool, args, step, fut):
         image = None
         store = self.batch.store
+        if tool in commands.TOOLS:
+            return await self.commands.execute(m, person, tool, args, step, fut)
+        if tool in browser.BROWSER:
+            try:
+                return await self.browser.execute(m, person, tool, args, step, fut)
+            except (OSError, TimeoutError) as exc:
+                raise ValueError("浏览器未响应或连接中断，请核对操作记录") from exc
         if tool == "swarm_progress":
             detail = args["summary"].strip()
             text = "公开进度已记录，可继续下一步。"
@@ -657,6 +726,8 @@ class Tools:
         return output, None, success
 
     def complete(self, m):
+        self.browser.cancel(m)
+        self.commands.cancel(m)
         if stop := self.checks.get(m["member"]):
             stop.set()
         p = self.people.get(m["member"], {})

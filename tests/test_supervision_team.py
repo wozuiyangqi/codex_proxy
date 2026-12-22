@@ -41,6 +41,7 @@ class Team(Pair):
         self.seq += 1
         turn = f"turn-{self.seq}"
         name = self.staff[tid]
+        self.inputs.append((tid, prompt))
         if output_schema:
             data = json.loads(prompt.split("\n")[-1])
             self.calls.append((name, data))
@@ -49,7 +50,10 @@ class Team(Pair):
             else:
                 self.waiting[name, data["执行人"]] = tid, turn
                 self.paused.set()
-        elif "实时监督模式的执行人" in self.threads[int(tid.split("-")[1]) - 1]["role"]:
+        elif any(
+            tag in self.threads[int(tid.split("-")[1]) - 1]["role"]
+            for tag in ("实时监督模式的执行人", "编排模式的执行人")
+        ):
             work = self.work.setdefault(name, [])
             work.append((tid, turn))
             self.execute(name, tid, turn, len(work))

@@ -10,6 +10,7 @@ from datetime import datetime
 from uuid import UUID
 
 from .db import encode
+from .intent import requests
 
 ONE_LIMIT = 900
 ROUND_LIMIT = 2400
@@ -34,7 +35,9 @@ def plan(question, mode, count, files, output, single=ONE_LIMIT, total=ROUND_LIM
     if mode in ("review", "debate", "native"):
         estimated += min(level, 250)
     predicted = output == "word" or (output == "auto" and (level >= single or estimated >= total))
+    exports = requests(question)
     return dict(
+        **({"exports": exports} if exports else {}),
         output=output,
         predicted=predicted,
         status="planning",
@@ -60,7 +63,7 @@ def followups(rows):
     result = []
     seen = set()
     for row in sorted(rows, key=lambda m: m.get("name") != "总指挥"):
-        if row["status"] != "done" or row["step"] in (0, 7):
+        if row["status"] != "done" or row["step"] in (0, 7, 8):
             continue
         final = row["content"].strip().split("\n")[-1].strip(" >#*-")
         match = re.fullmatch(
@@ -75,17 +78,21 @@ def followups(rows):
 def delivered(row):
     if row["step"] in (5, 6):
         return row["status"] == "done"
-    return row["step"] not in (0, 7)
+    return row["step"] not in (0, 7, 8)
 
 
 def decision(plan, rows):
     sizes = [len(m["content"].strip()) for m in rows if delivered(m) and m["content"].strip()]
     # A rejected attempt is audit history, not a failed delivery after a successful retry.
-    if any(r["step"] == 4 for r in rows):
-        executors = {r["member"] for r in rows if r["step"] in (5, 6)}
+    if any(r["step"] in (4, 8) for r in rows):
+        executors = set(plan.get("chain", {}).get("workers", [])) or {
+            r["member"] for r in rows if r["step"] in (5, 6)
+        }
         completed = {r["member"] for r in rows if r["step"] in (5, 6) and delivered(r)}
-        partial = not completed or completed != executors or any(
-            r["step"] == 4 and r["status"] != "done" for r in rows
+        partial = (
+            not completed
+            or completed != executors
+            or any(r["step"] in (3, 4, 8) and r["status"] != "done" for r in rows)
         )
     else:
         partial = any(r["status"] != "done" for r in rows)

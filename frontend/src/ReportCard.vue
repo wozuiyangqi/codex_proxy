@@ -1,13 +1,68 @@
 <script setup lang="ts">
 import { ref, computed } from 'vue'
-import { Download, LoaderCircle, ChevronDown, CornerUpRight, FileText } from 'lucide-vue-next'
-import { download, bytes, type Message, type Question } from './types'
+import {
+  Download,
+  LoaderCircle,
+  ChevronDown,
+  CornerUpRight,
+  FileText,
+  Presentation,
+  Sheet,
+  RotateCcw,
+} from 'lucide-vue-next'
+import {
+  api,
+  download,
+  bytes,
+  type Message,
+  type Question,
+  type ExportKind,
+  type ExportInfo,
+} from './types'
 const props = defineProps<{ origin: Message }>()
 const emit = defineEmits<{ error: [e: unknown]; answer: [q: Question] }>()
 const pending = ref(false),
   show = ref(false)
 const report = computed(() => props.origin.report!)
 const preparing = computed(() => ['preparing', 'planning'].includes(report.value.status))
+const files = computed(
+  () => Object.entries(report.value?.exports || {}) as [ExportKind, ExportInfo][],
+)
+const working = ref<Partial<Record<ExportKind, boolean>>>({})
+const names = { pptx: 'PPT', xlsx: 'Excel' }
+function detail(kind: ExportKind, file: ExportInfo) {
+  if (file.status === 'waiting') return '等待成员交付'
+  if (file.status === 'preparing') return '正在整理' + names[kind] + '，可继续查看回复'
+  if (file.status === 'ready')
+    return (
+      String(file.count) +
+      (kind === 'pptx' ? ' 页' : ' 个工作表') +
+      ' · ' +
+      bytes(file.size || 0) +
+      (report.value.partial ? ' · 仅含已交付内容' : '')
+    )
+  return file.detail || '本次生成未完成'
+}
+async function deliver(kind: ExportKind, file: ExportInfo) {
+  if (working.value[kind]) return
+  working.value[kind] = true
+  try {
+    const m = props.origin
+    const endpoint = '/rooms/' + m.room + '/reports/' + m.batch + '.' + kind
+    if (file.status === 'error') {
+      await api(endpoint + '/retry', 'POST')
+    } else {
+      await download(
+        endpoint + '?revision=' + (report.value.revision || 1),
+        (file.title || 'GPTBot-' + names[kind]) + '-' + m.batch.slice(0, 6) + '.' + kind,
+      )
+    }
+  } catch (e) {
+    emit('error', e)
+  } finally {
+    working.value[kind] = false
+  }
+}
 async function save() {
   if (pending.value) return
   pending.value = true
@@ -49,7 +104,9 @@ async function save() {
                 : '本轮讨论记录.docx'
         }}</b>
         <small v-if="report.status === 'planning'">{{
-          report.output === 'word' ? '全部成员完成后即可下载' : '回复结束后按实际长度决定是否生成 Word'
+          report.output === 'word'
+            ? '全部成员完成后即可下载'
+            : '回复结束后按实际长度决定是否生成 Word'
         }}</small>
         <small v-else
           >{{ report.replies }} 份回复 · {{ report.chars }} 字{{
@@ -90,6 +147,41 @@ async function save() {
       </button>
     </div>
   </section>
+  <section v-for="[kind, file] in files" :key="kind" class="report export" :class="kind">
+    <div class="paper">
+      <div class="sheet">
+        <component :is="kind === 'pptx' ? Presentation : Sheet" :size="23" stroke-width="1.7" />
+      </div>
+      <div class="caption">
+        <b>{{
+          file.title
+            ? file.title + '.' + kind
+            : names[kind] + (kind === 'pptx' ? ' 演示文稿' : ' 工作簿')
+        }}</b>
+        <small>{{ detail(kind, file) }}</small>
+      </div>
+      <LoaderCircle
+        v-if="working[kind] || ['waiting', 'preparing'].includes(file.status)"
+        class="loading-doc"
+        :size="18"
+      />
+      <button
+        v-else-if="['ready', 'error'].includes(file.status)"
+        class="download"
+        @click="deliver(kind, file)"
+        :aria-label="(file.status === 'ready' ? '下载 ' : '单独重试 ') + names[kind]"
+      >
+        <component :is="file.status === 'ready' ? Download : RotateCcw" :size="15" />
+        <span>{{ file.status === 'ready' ? '下载 ' : '单独重试 ' }}{{ names[kind] }}</span>
+      </button>
+    </div>
+    <details v-if="file.outline?.length">
+      <summary>{{ kind === 'pptx' ? '查看每页标题' : '查看工作表' }}</summary>
+      <ol>
+        <li v-for="(title, i) in file.outline" :key="i">{{ title }}</li>
+      </ol>
+    </details>
+  </section>
 </template>
 <style scoped>
 .report {
@@ -104,6 +196,47 @@ async function save() {
   align-items: center;
   gap: 12px;
   padding: 14px;
+}
+.report + .report {
+  margin-top: -16px;
+}
+.export.pptx {
+  --accent: #b04424;
+  --color: #ffebe3;
+}
+.export.xlsx {
+  --accent: #227452;
+  --color: #ddf5e9;
+}
+.export {
+  background: white;
+  border-color: #ece5e6;
+}
+.export .caption {
+  overflow-wrap: anywhere;
+}
+.export .sheet {
+  background: var(--color);
+  color: var(--accent);
+}
+.export .download {
+  background: var(--accent);
+}
+.export .download:hover {
+  filter: brightness(0.94);
+}
+.export .loading-doc,
+.export summary {
+  color: var(--accent);
+}
+.export details {
+  padding: 0 15px 12px 66px;
+  font-size: 12px;
+  line-height: 1.75;
+  overflow-wrap: anywhere;
+}
+.export summary {
+  cursor: pointer;
 }
 .sheet {
   width: 40px;

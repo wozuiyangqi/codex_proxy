@@ -59,12 +59,24 @@ sys.path.insert(0,str(service))
 sys.path.append(str(next((runtime/"lib").glob("python*/site-packages"))))
 from swarm.api import app
 from swarm.reports import render
+from swarm import chromium, office, commands, routing, mysql_work
+assert commands.command("wc -l orders.sql").program == "wc"
+assert mysql_work.parse("CREATE TABLE orders (id BIGINT PRIMARY KEY)").write
+assert routing.quick("设计订单数据库",[dict(id=1,name="小林",role="后端"),dict(id=2,name="小陆",role="架构师")]).primary == 1
+import zipfile, httpx
 from PIL import Image
 import io
 data = io.BytesIO()
 Image.new("RGB",(10,10),"pink").save(data,format="JPEG")
 assert len(render([dict(created=0, role="验证", detail="", content="测试")])) > 30000
-print("Embedded Python",sys.version.split()[0], "SQLite, ncurses, JPEG, ASGI, Word OK")
+with httpx.Client(trust_env=False) as client:
+    assert client.build_request("GET", "https://example.org/").url.scheme == "https"
+deck = office.presentation([dict(title="验证", chart=dict(name="数量",labels=["甲","乙"],values=[1,3]))])
+with zipfile.ZipFile(io.BytesIO(deck)) as z:
+    assert "ppt/charts/chart1.xml" in z.namelist()
+    with zipfile.ZipFile(io.BytesIO(z.read("ppt/embeddings/chart1.xlsx"))) as x:
+        assert "xl/worksheets/sheet1.xml" in x.namelist()
+print("Embedded Python",sys.version.split()[0], "SQLite, ncurses, JPEG, ASGI, Word, browser client, PPT, Excel, routing, restricted Shell and MySQL parser OK")
 """,
             str(service),
         ],

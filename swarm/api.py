@@ -7,6 +7,7 @@ import re
 from contextlib import asynccontextmanager, suppress
 from functools import partial
 from typing import Annotated, Literal
+from urllib.parse import urlsplit
 from uuid import UUID
 
 from fastapi import Depends, FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
@@ -14,21 +15,22 @@ from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from . import catalog, features, files, reports
+from . import catalog, features, files, mysql_work, reports, routing
 from .auth import Accounts, Session
+from .browser import Grant, local_site
 from .codex import MAX_NATIVE, Codex
 from .db import ASSETS, BINDING, DuplicateKey, Store, UploadConflict, encode, now
 from .engine import Batch, failure, history_text
 from .scenarios import SCENARIOS
-from .supervision import Rule, validate_rules
+from .supervision import MAX_MEMBERS, Dependency, Rule, validate_dependencies, validate_rules
 
 logger = logging.getLogger(__name__)
 store = Store()
-accounts = Accounts(store)
-Current = Annotated[Session, Depends(accounts.require)]
 jobs = {}
+accounts = Accounts(store, jobs)
+Current = Annotated[Session, Depends(accounts.require)]
 mutate = asyncio.Lock()
 gate = asyncio.Lock()
 
@@ -64,6 +66,11 @@ app.include_router(accounts.router)
 
 @app.exception_handler(RequestValidationError)
 async def validation_error(request: Request, exc: RequestValidationError):
+    if request.url.path.endswith("/database"):
+        return JSONResponse(
+            {"detail": "请核对本机 MySQL 库名、账号、端口和密码，不支持系统库或应用库"},
+            status_code=422,
+        )
     if request.url.path.startswith("/api/auth/"):
         # The default validation response includes the rejected input.
         return JSONResponse(
@@ -130,6 +137,15 @@ class Person(Input):
     skills: list[ProfileName] = Field(default_factory=list, max_length=12)
     access: Literal["none", "read", "propose", "auto", "develop"] = "none"
     tests: bool = False
+    browser: Grant = Field(default_factory=Grant)
+    shell: Literal["none", "read", "confirm"] = "none"
+    database: mysql_work.Grant = Field(default_factory=mysql_work.Grant)
+
+    @model_validator(mode="after")
+    def check_terminal(self):
+        if self.shell != "none" and self.access == "none":
+            raise ValueError("请先授予项目读取权限")
+        return self
 
 
 class Preferences(Input):
@@ -143,7 +159,10 @@ class Question(Preferences):
     text: str = Field(default="", max_length=12000)
     attachments: list[Uploaded] = Field(default_factory=list, max_length=files.MAX_FILES)
     output: Literal["auto", "inline", "word"] = "auto"
-    mode: Literal["parallel", "review", "debate", "native", "supervise"] = "parallel"
+    mode: Literal["parallel", "review", "debate", "native", "supervise", "workflow", "auto"] = (
+        "parallel"
+    )
+    dependencies: list[Dependency] = Field(default_factory=list, max_length=90)
     supervisor_id: int | None = Field(default=None, gt=0, strict=True)
     rules: list[Rule] | None = Field(default=None, min_length=1, max_length=90)
     supervision_revision: int | None = Field(default=None, ge=0, strict=True)
@@ -259,7 +278,9 @@ async def get_room(user: Owner, rid: int):
         by_id.update({m["id"]: m.copy() for m in job.rows})
         rows = list(by_id.values())
     project = await store.workspace(rid)
+    link = mysql_work.connection(store, rid, user.digest)
     return dict(
+        database=link.public() if link else {"connected": False},
         members=members,
         messages=rows,
         busy=bool(job),
@@ -309,13 +330,31 @@ async def older(user: Owner, rid: int, before: int):
     return await store.history(rid, before)
 
 
-async def write_person(user, rid, data, mid=None):
+def check_browser(user, request, sites):
+    for site in sites:
+        if local_site(site):
+            catalog.admin(user)
+            if urlsplit(site).port == request.url.port:
+                raise HTTPException(422, "不能将 GPTBot 本机服务设为浏览器目标")
+
+
+async def write_person(user, rid, data, request, mid=None):
     async with mutate, store.change_lock:
         members = await store.members(rid)
         if data.name in ("全员", "所有人", "总指挥", "我"):
             raise HTTPException(422, "此昵称已被保留")
         if data.tests and data.access == "none":
             raise HTTPException(422, "需要先允许成员访问项目才能申请测试")
+        check_browser(user, request, data.browser.sites)
+        if data.shell != "none" or data.database.mode != "none":
+            catalog.admin(user)
+        if data.database.mode != "none":
+            link = mysql_work.connection(store, rid, user.digest)
+            existing = next((p for p in members if p["id"] == mid), {})
+            if (not link or not link.matches(data.database)) and existing.get(
+                "database"
+            ) != data.database.model_dump():
+                raise HTTPException(409, "请先在本群连接对应授权库，再授予成员数据库权限")
         if mid is not None and not any(m["id"] == mid for m in members):
             raise HTTPException(404, "找不到这位成员")
         if mid is None and len(members) >= 50:
@@ -357,13 +396,13 @@ async def write_person(user, rid, data, mid=None):
 
 
 @app.post("/api/rooms/{rid}/members")
-async def add_person(user: Owner, rid: int, data: Person):
-    return await write_person(user, rid, data)
+async def add_person(user: Owner, rid: int, data: Person, request: Request):
+    return await write_person(user, rid, data, request)
 
 
 @app.put("/api/rooms/{rid}/members/{mid}")
-async def edit_person(user: Owner, rid: int, mid: int, data: Person):
-    return await write_person(user, rid, data, mid)
+async def edit_person(user: Owner, rid: int, mid: int, data: Person, request: Request):
+    return await write_person(user, rid, data, request, mid)
 
 
 @app.delete("/api/rooms/{rid}/members/{mid}")
@@ -409,7 +448,29 @@ async def ask(user: Owner, rid: int, data: Question, request: Request):
             raise HTTPException(409, "本群仍在回复，请等待或停止本轮")
         people = await store.members(rid)
         selected = set(data.members)
-        if data.mode == "supervise":
+        if data.mode == "auto":
+            if not selected:
+                try:
+                    selected = set(routing.mentions(data.text, people))
+                except ValueError as exc:
+                    raise HTTPException(422, str(exc)) from exc
+            if selected:
+                data.mode = "parallel"  # Explicit recipients always take priority.
+            else:
+                selected = {p["id"] for p in people}
+        if data.dependencies and data.mode != "workflow":
+            raise HTTPException(422, "只有任务编排支持设置执行顺序")
+        if data.mode == "workflow":
+            if (
+                data.supervisor_id is not None
+                or len(data.members) != len(selected)
+                or data.supervision_revision is not None
+                or len(selected) > MAX_MEMBERS
+            ):
+                raise HTTPException(
+                    422, f"任务编排请指定本轮关系，并选择不超过 {MAX_MEMBERS} 位不同的成员"
+                )
+        elif data.mode == "supervise":
             if data.rules is not None:
                 if data.supervisor_id is not None or len(data.members) != len(selected):
                     raise HTTPException(422, "请使用唯一的成员与监督关系")
@@ -425,7 +486,7 @@ async def ask(user: Owner, rid: int, data: Question, request: Request):
             or data.rules is not None
             or data.supervision_revision is not None
         ):
-            raise HTTPException(422, "只有实时监督模式可以指定监督人")
+            raise HTTPException(422, "请在实时监督或任务编排中指定监督关系")
         if data.mode == "native" and len(selected) > MAX_NATIVE:
             raise HTTPException(422, f"原生蜂群一次最多点名 {MAX_NATIVE} 位成员")
         if data.mode == "native" and not selected:
@@ -437,7 +498,7 @@ async def ask(user: Owner, rid: int, data: Question, request: Request):
             if data.mode == "supervise" and data.rules is None:
                 people.sort(key=lambda p: p["id"] != data.supervisor_id)
             if data.rules is not None:
-                rules = checked_graph(data.rules, people)
+                rules = checked_graph(data.rules, people, exact=data.mode != "workflow")
                 if data.supervision_revision is not None:
                     saved = await store.supervision(rid)
                     if (
@@ -451,8 +512,10 @@ async def ask(user: Owner, rid: int, data: Question, request: Request):
         if not data.text and not data.attachments:
             raise HTTPException(422, "请输入问题或选择附件")
         attachments = await files.selected_files(store, rid, data.attachments)
+        for person in people:
+            check_browser(user, request, (person.get("browser") or {}).get("sites", []))
         roster = {str(p["id"]): encode(p) for p in people} if data.mode == "parallel" else {}
-        project = await catalog.bind(store, user.id, rid, people)
+        project = None if data.mode == "auto" else await catalog.bind(store, user.id, rid, people)
         context = history_text(await store.history(rid, limit=60, completed=True))
         if scenario := request.state.scenario:
             context = f"当前群聊中，提问者担任本公司的{scenario.role}。\n" + context
@@ -468,13 +531,25 @@ async def ask(user: Owner, rid: int, data: Question, request: Request):
             data.native_count,
         )
         job.batch = request_id
+        job.owner_id = user.id
+        job.session_id = user.digest
+        if data.mode == "workflow":
+            try:
+                job.dependencies = validate_dependencies(data.dependencies, people)
+            except ValueError as exc:
+                raise HTTPException(422, str(exc)) from exc
         if job.supervision:
-            job.supervision.rules=data.rules
+            job.supervision.rules = data.rules
         if data.mode == "parallel":
             job.snapshot = dict(
-                roster=roster, context=context, limit=data.limit, attachments=data.attachments,
+                roster=roster,
+                context=context,
+                limit=data.limit,
+                attachments=data.attachments,
                 workspace=await store.workspace(rid),
-                profiles={str(p["id"]): p["_profile"].revision for p in people if p.get("_profile")},
+                profiles={
+                    str(p["id"]): p["_profile"].revision for p in people if p.get("_profile")
+                },
             )
         job.project = project
         job.files = attachments
@@ -522,12 +597,16 @@ async def batch_report(user: Owner, rid: int, batch: UUID, revision: int):
     latest = {row["member"]: row for row in rows}
     if not latest or any(row["status"] in ("running", "queued") for row in latest.values()):
         raise HTTPException(409, "报告尚未完成")
-    return dict(batch=key[1], revision=revision, report=json.loads(records[0]["info"]),
-                answers=list(latest.values()))
+    return dict(
+        batch=key[1],
+        revision=revision,
+        report=json.loads(records[0]["info"]),
+        answers=list(latest.values()),
+    )
 
 
 @app.post("/api/rooms/{rid}/batches/{batch}/retry")
-async def retry_batch(user: Owner, rid: int, batch: UUID, data: Retry):
+async def retry_batch(user: Owner, rid: int, batch: UUID, data: Retry, request: Request):
     key = (rid, str(batch))
     token = str(data.request_id)
     selected = set(data.members)
@@ -549,7 +628,8 @@ async def retry_batch(user: Owner, rid: int, batch: UUID, data: Retry):
             raise HTTPException(409, "本群仍在回复")
         rounds = await store.all(
             "SELECT r.revision,r.snapshot,s.info FROM swarm_rounds r JOIN swarm_reports s "
-            "ON s.room=r.room AND s.batch=r.batch WHERE r.room=%s AND r.batch=%s", key,
+            "ON s.room=r.room AND s.batch=r.batch WHERE r.room=%s AND r.batch=%s",
+            key,
         )
         if not rounds:
             raise HTTPException(404, "未找到可重试的并行轮次")
@@ -559,23 +639,34 @@ async def retry_batch(user: Owner, rid: int, batch: UUID, data: Retry):
         snap = json.loads(record["snapshot"])
         plan = json.loads(record["info"])
         rows = await store.all(
-            "SELECT * FROM messages WHERE room=%s AND batch=%s ORDER BY id", key,
+            "SELECT * FROM messages WHERE room=%s AND batch=%s ORDER BY id",
+            key,
         )
         states = {m["member"]: m["status"] for m in rows if m["step"] == 1}
-        if not rows or rows[0]["step"] or any(states.get(i) not in ("failed", "interrupted") for i in selected):
+        if (
+            not rows
+            or rows[0]["step"]
+            or any(states.get(i) not in ("failed", "interrupted") for i in selected)
+        ):
             raise HTTPException(409, "仅能重试失败或中断的成员")
         people = [p for p in await store.members(rid) if p["id"] in selected]
-        if len(people) != len(selected) or any(
-            json.loads(snap["roster"].get(str(p["id"]), "null")) != p for p in people
-        ) or await store.workspace(rid) != snap["workspace"]:
+        if (
+            len(people) != len(selected)
+            or any(
+                (BINDING | json.loads(snap["roster"].get(str(p["id"]), "{}"))) != p for p in people
+            )
+            or await store.workspace(rid) != snap["workspace"]
+        ):
             raise HTTPException(409, "成员或项目配置已变化")
         project = await catalog.bind(store, user.id, rid, people)
         for p in people:
+            check_browser(user, request, (p.get("browser") or {}).get("sites", []))
             profile = p.get("_profile")
             if (profile.revision if profile else None) != snap["profiles"].get(str(p["id"])):
                 raise HTTPException(409, "成员指令已变化")
         uploads = await store.all(
-            "SELECT file_id,info FROM swarm_uploads WHERE room=%s AND msg=%s", (rid, rows[0]["id"]),
+            "SELECT file_id,info FROM swarm_uploads WHERE room=%s AND msg=%s",
+            (rid, rows[0]["id"]),
         )
         by_id = {u["file_id"]: json.loads(u["info"]) for u in uploads}
         if set(by_id) != set(snap["attachments"]):
@@ -592,13 +683,32 @@ async def retry_batch(user: Owner, rid: int, batch: UUID, data: Retry):
             raise HTTPException(429, "可用额度不足")
         prefs = await preferences(user)
         limit = min(snap["limit"], prefs.limit) if prefs else snap["limit"]
-        job = Batch(store, partial(send, user.id), rid, "parallel", rows[0]["content"],
-                    people, snap["context"], limit)
+        job = Batch(
+            store,
+            partial(send, user.id),
+            rid,
+            "parallel",
+            rows[0]["content"],
+            people,
+            snap["context"],
+            limit,
+        )
         job.batch = key[1]
+        job.owner_id = user.id
+        job.session_id = user.digest
         job.project = project
         job.files = [by_id[i] for i in snap["attachments"]]
-        job.report = reports.plan(job.question, "parallel", len(states), job.files,
-                                  plan["output"], plan["single"], plan["total"])
+        job.report = reports.plan(
+            job.question,
+            "parallel",
+            len(states),
+            job.files,
+            plan["output"],
+            plan["single"],
+            plan["total"],
+        )
+        if "chain" in plan:
+            job.report["chain"] = plan["chain"] | {"limit": limit}
         try:
             await job.prepare_retry(rows[0], token, revision, selection)
         except UploadConflict as exc:

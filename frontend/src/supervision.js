@@ -38,7 +38,9 @@ export function graphPreset(kind, members, selected) {
     return members.filter((m) => m.id !== selected).map((m) => link(selected, m.id))
   }
   const pm = unique(members, /产品经理|产品负责人|产品总监/)
-  const dedicated = members.filter((m) => /^(测试工程师|测试|质量工程师|质量负责人|QA)$/i.test(m.role))
+  const dedicated = members.filter((m) =>
+    /^(测试工程师|测试|质量工程师|质量负责人|QA)$/i.test(m.role),
+  )
   const qa = unique(dedicated.length ? dedicated : members, /测试|质量工程师|质量负责人|QA/i)
   const front = unique(members, /前端/)
   const back = unique(members, /后端/)
@@ -82,7 +84,11 @@ export function cellLabel(edge) {
 export function graphSummary(rules) {
   const leads = new Set(rules.map((r) => r.supervisor))
   const targets = new Set(rules.map((r) => r.executor))
-  return { reviewers: leads.size, workers: targets.size, people: new Set([...leads, ...targets]).size }
+  return {
+    reviewers: leads.size,
+    workers: targets.size,
+    people: new Set([...leads, ...targets]).size,
+  }
 }
 export function roleFor(id, rules) {
   const lead = rules.some((r) => r.supervisor === id)
@@ -118,13 +124,17 @@ export function graphAudience(members, rules, text, needsReview = false) {
   if (involved.size > 10) return issue('每轮最多 10 位参与成员，请减少关系')
   const ids = members.filter((m) => involved.has(m.id)).map((m) => m.id)
   const parsed = resolveAudience(members, ids, text)
-  if (parsed.problem || parsed.ids.length !== ids.length) return issue('只能点名本轮监督关系中的成员')
+  if (parsed.problem || parsed.ids.length !== ids.length)
+    return issue('只能点名本轮监督关系中的成员')
   return parsed
 }
 
 /** @param {Message[]} rows @returns {Message[]} */
 export function orderedReplies(rows) {
   const result = []
+  const planned = new Set(
+    rows.filter((m) => m.step === 8 || m.report?.chain?.mode === 'workflow').map((m) => m.batch),
+  )
   let batch = ''
   let deliveries = []
   for (const m of rows) {
@@ -135,7 +145,7 @@ export function orderedReplies(rows) {
     }
     if (
       (m.step && m.role === '原生蜂群' && !m.member) ||
-      ([5, 6].includes(m.step) && m.status === 'done')
+      (!planned.has(m.batch) && [5, 6].includes(m.step) && m.status === 'done')
     )
       deliveries.push(m)
     else result.push(m)

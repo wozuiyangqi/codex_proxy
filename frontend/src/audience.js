@@ -22,6 +22,10 @@ export function resolveAudience(members, chosen, text, needsChoice = false, nati
     namedAll: native && all,
   }
 }
+// An empty audience requests selection only in modes that have a dispatcher.
+export function recipientIds(mode, audience) {
+  return (mode === 'native' || mode === 'auto') && audience.all ? [] : audience.ids
+}
 export function stripMentions(text, name) {
   return text
     .replace(mention, (full, space, n) =>
@@ -36,7 +40,9 @@ export function supervisionPair(members, saved, selection = []) {
     try {
       const ids = JSON.parse(saved)
       if (Array.isArray(ids) && ids.length === 2)
-        return ids.map((id, i) => (members.some((m) => m.id === id) && (!i || ids[0] !== id) ? id : 0))
+        return ids.map((id, i) =>
+          members.some((m) => m.id === id) && (!i || ids[0] !== id) ? id : 0,
+        )
     } catch {
       /* A corrupted preference requires an explicit selection. */
     }
@@ -60,7 +66,11 @@ export function supervisionPair(members, saved, selection = []) {
 export function supervisionAudience(members, pair, text) {
   const problem = (message) => ({ ids: [], problem: message, all: false, namedAll: false })
   if (members.length < 2) return problem('请先在群里添加至少两位成员')
-  if (pair.length !== 2 || pair[0] === pair[1] || pair.some((id) => !members.some((m) => m.id === id)))
+  if (
+    pair.length !== 2 ||
+    pair[0] === pair[1] ||
+    pair.some((id) => !members.some((m) => m.id === id))
+  )
     return problem('请分别选择监督人和执行人')
   const parsed = resolveAudience(members, pair, text)
   if (parsed.problem || parsed.ids.length !== 2) return problem('实时监督只支持点名这两位成员')

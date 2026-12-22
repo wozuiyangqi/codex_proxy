@@ -36,6 +36,7 @@ import {
   X,
   Workflow,
   CodeXml,
+  Database,
 } from 'lucide-vue-next'
 import type {
   Catalog,
@@ -50,9 +51,11 @@ import type {
   Scenario,
   Rule,
   Supervision,
+  Flow,
+  DatabaseState,
 } from './types'
 import { api } from './types'
-import { resolveAudience, stripMentions } from './audience.js'
+import { recipientIds, resolveAudience, stripMentions } from './audience.js'
 import {
   initialGraph,
   graphAudience,
@@ -62,6 +65,9 @@ import {
   passedChecks,
 } from './supervision.js'
 import SupervisionEditor from './SupervisionEditor.vue'
+import WorkflowEditor from './WorkflowEditor.vue'
+import CallChain from './CallChain.vue'
+import { checkFlow } from './flow.js'
 import Avatar from './Avatar.vue'
 import Reply from './Reply.vue'
 import MemberForm from './MemberForm.vue'
@@ -69,6 +75,7 @@ import UserSettings from './UserSettings.vue'
 import FileTray from './FileTray.vue'
 import Library from './Library.vue'
 import Project from './Project.vue'
+import DatabaseForm from './DatabaseForm.vue'
 import Changes from './Changes.vue'
 import ReportCard from './ReportCard.vue'
 import { useUploads } from './uploads'
@@ -100,12 +107,18 @@ const current = computed(() => rooms.value.find((r) => r.id === rid.value))
 const base = computed(() => '/rooms/' + rid.value)
 const draft = ref(''),
   chosen = ref<number[]>([]),
-  mode = ref<Mode>('parallel')
+  mode = ref<Mode>('auto')
 const busy = ref(false),
   online = ref(false),
   pending = ref(false),
   loading = ref(false)
 const workspace = ref('')
+const database = ref<DatabaseState>({ connected: false })
+function databaseSaved(state: DatabaseState, room: number) {
+  if (room !== rid.value) return
+  database.value = state
+  close()
+}
 const changes = ref<InstanceType<typeof Changes>>()
 const catalog = ref<Catalog>({ agents: [], skills: [], warnings: [], editable: false })
 async function loadCatalog() {
@@ -196,7 +209,19 @@ const presets = computed(
     })) ?? defaults,
 )
 const modes = [
+  {
+    id: 'auto',
+    name: '智能分配',
+    icon: Sparkles,
+    note: '按任务匹配本群 1–4 人，点名时只发给指定成员',
+  },
   { id: 'parallel', name: '并行回答', icon: Layers3, note: '选中的成员分别独立回答' },
+  {
+    id: 'workflow',
+    name: '任务编排',
+    icon: Workflow,
+    note: '总指挥分工，按监督和交接顺序执行后汇总',
+  },
   {
     id: 'supervise',
     name: '实时监督',
@@ -265,23 +290,35 @@ const audience = computed(() =>
         chosen.value,
         draft.value,
         needsChoice.value,
-        mode.value === 'native',
+        mode.value === 'native' || mode.value === 'auto',
       ),
 )
 const targets = computed(() => members.value.filter((m) => audience.value.ids.includes(m.id)))
+const workflow = computed(() => mode.value === 'workflow')
+// Per-room drafts stay in this signed-in session. Each sent plan is frozen in history.
+const flows = ref(new Map<number, Flow>())
+const flow = computed<Flow>(() => flows.value.get(rid.value) || { rules: [], dependencies: [] })
+const flowIssue = computed(() => audience.value.problem || checkFlow(targets.value, flow.value))
+function applyFlow(value: Flow) {
+  flows.value.set(rid.value, value)
+  close()
+}
 const selected = computed(() => (audience.value.all ? [] : targets.value))
 function isSelected(id: number) {
   if (supervised.value) return !!roleFor(id, rules.value)
   return chosen.value.includes(id) || selected.value.some((m) => m.id === id)
 }
 const native = computed(() => mode.value === 'native')
+const automatic = computed(() => mode.value === 'auto' && audience.value.all)
 const count = computed(() =>
-  mode.value === 'parallel' ? targets.value.length : targets.value.length * 2 + 1,
+  ['parallel', 'auto'].includes(mode.value) ? targets.value.length : targets.value.length * 2 + 1,
 )
 const valid = computed(() =>
-  native.value
-    ? !audience.value.problem && selected.value.length <= 10
-    : targets.value.length >= (mode.value === 'parallel' ? 1 : 2),
+  workflow.value
+    ? !flowIssue.value
+    : native.value
+      ? !audience.value.problem && selected.value.length <= 10
+      : targets.value.length >= (['parallel', 'auto'].includes(mode.value) ? 1 : 2),
 )
 const canSend = computed(
   () =>
@@ -348,9 +385,13 @@ function chooseAll() {
   input.value?.focus()
 }
 function identify(m: Member) {
-  const live = messages.value.find((x) => x.member === m.id && ['running', 'queued'].includes(x.status))
+  const live = messages.value.find(
+    (x) => x.member === m.id && ['running', 'queued'].includes(x.status),
+  )
   if (live?.step === 7) return '正在核对'
   if (live?.step === 4) return '正在定方向'
+  if (live?.steps?.some((s) => s.command_request)) return '等待你审批'
+  if (live?.steps?.some((s) => s.browser_request)) return '等待浏览器确认'
   if (!live && supervised.value && roleFor(m.id, rules.value))
     return roleFor(m.id, rules.value) + ' · ' + m.role
   return live?.status === 'running' ? '正在回复' : live ? '排队中' : m.role
@@ -397,13 +438,14 @@ async function selectRoom(id: number, reset = true) {
     draft.value = saved?.text || ''
     chosen.value = saved?.selection || []
     const lastMode = localStorage.getItem(pref + 'mode.' + id)
-    mode.value = saved?.mode || modes.find((m) => m.id === lastMode)?.id || 'parallel'
+    mode.value = saved?.mode || modes.find((m) => m.id === lastMode)?.id || 'auto'
     quote.value = saved?.quote || null
     needsChoice.value = saved?.needsChoice || false
     members.value = []
     settings.value = { rules: [], revision: 0, needs_review: false }
     messages.value = []
     workspace.value = ''
+    database.value = { connected: false }
     busy.value = false
     menu.value = ''
     pinned.value = true
@@ -418,6 +460,7 @@ async function selectRoom(id: number, reset = true) {
     replaceMembers(data.members)
     messages.value = data.messages
     workspace.value = data.workspace || ''
+    database.value = data.database || { connected: false }
     busy.value = data.busy
     hasOlder.value = messages.value.length >= 100
     for (const e of backlog) receive(e)
@@ -574,11 +617,12 @@ function changeMode(id: Mode) {
   if (rid.value) localStorage.setItem(pref + 'mode.' + rid.value, id)
   menu.value = ''
   input.value?.focus()
+  if (id === 'workflow' && targets.value.length > 1 && targets.value.length <= 10) show('workflow')
 }
 function quoteReply(m: Message) {
   quote.value = m
   if (!supervised.value && m.member && members.value.some((p) => p.id === m.member)) {
-    mode.value = 'parallel'
+    if (mode.value !== 'auto') mode.value = 'parallel'
     chosen.value = [m.member]
     needsChoice.value = false
   }
@@ -588,7 +632,7 @@ let previousRequest = { key: '', id: '' }
 async function submit() {
   if (!canSend.value || busy.value) return
   let text = draft.value.trim()
-  const ids = targets.value.map((m) => m.id)
+  const ids = recipientIds(mode.value, audience.value)
   if (quote.value)
     text = '引用 ' + quote.value.name + '「' + quote.value.content.slice(0, 600) + '」\n\n' + text
   if (text.length > 12000) {
@@ -597,6 +641,8 @@ async function submit() {
   }
   if (
     !native.value &&
+    !automatic.value &&
+    !workflow.value &&
     !supervised.value &&
     count.value > 10 &&
     !window.confirm('本轮预计发起 ' + count.value + ' 次请求，继续吗？')
@@ -610,10 +656,16 @@ async function submit() {
     const args = {
       text,
       mode: mode.value,
+      ...(workflow.value
+        ? {
+            dependencies: flow.value.dependencies,
+            ...(flow.value.rules.length ? { rules: flow.value.rules } : {}),
+          }
+        : {}),
       ...(supervised.value
         ? { rules: rules.value, supervision_revision: settings.value.revision }
         : {}),
-      members: native.value && audience.value.all ? [] : ids,
+      members: ids,
       ...limits.value,
       native_count: nativeCount.value,
       attachments: staged.value.map((f) => f.id),
@@ -629,6 +681,7 @@ async function submit() {
     sent(id)
     if (id === rid.value) {
       draft.value = ''
+      if (args.mode === 'auto') chosen.value = []
       quote.value = null
       bottom()
     } else drafts.delete(id)
@@ -664,15 +717,19 @@ function showReply(m: Message) {
 // A stream update replaces just one message. Reuse lengths of the other visible replies.
 const lengths = new WeakMap<Message, number>()
 const presentations = computed(() => {
-  const groups = new Map<string, { origin?: Message; chars: number; longest: number; count: number }>()
+  const groups = new Map<
+    string,
+    { origin?: Message; rows: Message[]; chars: number; longest: number; count: number }
+  >()
   for (const m of messages.value) {
     let group = groups.get(m.batch)
     if (!group) {
-      group = { chars: 0, longest: 0, count: 0 }
+      group = { rows: [], chars: 0, longest: 0, count: 0 }
       groups.set(m.batch, group)
     }
+    group.rows.push(m)
     if (!m.step) group.origin = m
-    else if (m.step !== 7 && !(m.step >= 5 && m.status === 'stopped')) {
+    else if (![7, 8].includes(m.step) && !(m.step >= 5 && m.status === 'stopped')) {
       group.count++
       let chars = lengths.get(m)
       if (chars === undefined) {
@@ -686,7 +743,7 @@ const presentations = computed(() => {
   return groups
 })
 function compact(m: Message) {
-  if (!m.step || m.step === 4 || m.step === 7 || (m.step >= 5 && m.status !== 'done')) return false
+  if (!m.step || [4, 7, 8].includes(m.step) || (m.step >= 5 && m.status !== 'done')) return false
   const group = presentations.value.get(m.batch)
   const r = group?.origin?.report
   if (!r || r.output === 'inline' || r.status === 'inline' || r.status === 'error') return false
@@ -701,7 +758,7 @@ function compact(m: Message) {
 function answer(q: Question, batch: string) {
   const person = members.value.find((p) => p.id === q.member)
   if (!supervised.value && person) {
-    mode.value = 'parallel'
+    if (mode.value !== 'auto') mode.value = 'parallel'
     chosen.value = [person.id]
     needsChoice.value = false
   }
@@ -713,6 +770,19 @@ function answer(q: Question, batch: string) {
   else draft.value = '关于“' + q.text + '”\n' + draft.value
   input.value?.focus()
 }
+const liveChain = computed(() => {
+  if (!busy.value && !pending.value) return
+  const groups = [...presentations.value.values()].reverse()
+  return groups.find(
+    (group) =>
+      group.origin?.report?.chain &&
+      (group.rows.some((m) => ['running', 'queued'].includes(m.status)) ||
+        ['planning', 'preparing'].includes(group.origin.report.status) ||
+        Object.values(group.origin.report.exports || {}).some((item) =>
+          ['waiting', 'preparing'].includes(item.status),
+        )),
+  )
+})
 const latestSwarm = computed(() => {
   const last = messages.value.at(-1)
   if (!last) return []
@@ -727,6 +797,7 @@ const stateNames: Record<Message['status'], string> = {
   stopped: '已停止',
   skipped: '未启动',
   failed: '失败',
+  interrupted: '已中断',
 }
 function jumpToReply(id: number) {
   const reply = document.getElementById('reply-' + id)
@@ -837,7 +908,8 @@ onBeforeUnmount(() => {
         >
           <div class="room-title">
             <MessagesSquare :size="16" /><strong>{{ r.name }}</strong
-            ><i v-if="r.busy" class="pulse"></i><small v-if="r.preview">{{ timeOf(r.updated) }}</small>
+            ><i v-if="r.busy" class="pulse"></i
+            ><small v-if="r.preview">{{ timeOf(r.updated) }}</small>
           </div>
           <div class="preview">{{ r.preview || r.size + ' 位成员 · 暂无消息' }}</div>
         </button>
@@ -883,7 +955,24 @@ onBeforeUnmount(() => {
           aria-label="项目工作区"
           :title="workspace || '绑定项目目录'"
         >
-          <FolderOpen :size="17" /><span>{{ workspace ? workspace.split('/').at(-1) : '工作区' }}</span>
+          <FolderOpen :size="17" /><span>{{
+            workspace ? workspace.split('/').at(-1) : '工作区'
+          }}</span>
+        </button>
+        <button
+          v-if="user.owner"
+          :disabled="!current || loading"
+          class="plain header-tool"
+          :class="{ bound: database.connected }"
+          @click="show('database')"
+          aria-label="本群数据库"
+          :title="
+            database.connected
+              ? '已连接 ' + database.user + '@127.0.0.1:' + database.port + '/' + database.name
+              : '连接本机 MySQL'
+          "
+        >
+          <Database :size="17" /><span>{{ database.connected ? database.name : '数据库' }}</span>
         </button>
         <button
           class="plain header-tool"
@@ -907,7 +996,20 @@ onBeforeUnmount(() => {
         <CircleAlert :size="15" />{{ !online ? '正在重新连接本机服务…' : accountError }}
         <button v-if="online" class="plain" @click="refreshAccount">重试</button>
       </div>
-      <div v-if="latestSwarm.length > 1" class="agent-strip" role="group" aria-label="本轮蜂群回复">
+      <CallChain
+        v-if="liveChain?.origin?.report?.chain"
+        :key="liveChain.origin.batch"
+        active
+        :chain="liveChain.origin.report.chain"
+        :rows="liveChain.rows"
+        @jump="jumpToReply"
+      />
+      <div
+        v-else-if="latestSwarm.length > 1"
+        class="agent-strip"
+        role="group"
+        aria-label="本轮蜂群回复"
+      >
         <small>本轮回复</small>
         <button
           v-for="m in latestSwarm"
@@ -945,15 +1047,22 @@ onBeforeUnmount(() => {
               selected.length ? '点名成员' : '临时专家'
             }}，并汇总回复。
           </p>
+          <p v-else-if="workflow">设置监督和交接顺序。发出任务后，顶部将实时显示每一步的进度。</p>
           <p v-else-if="supervised">按关系分配监督人。发现偏离时，可只打断对应的执行人。</p>
-          <p v-else-if="members.length">让 {{ members.length }} 位成员一起回答，或用 <b>@</b> 点名。</p>
+          <p v-else-if="mode === 'auto' && members.length">
+            直接发任务，按专长自动选人。也可以用 <b>@</b> 点名。
+          </p>
+          <p v-else-if="members.length">
+            让 {{ members.length }} 位成员一起回答，或用 <b>@</b> 点名。
+          </p>
           <p v-else>配置你的专属成员，也可以直接开启原生蜂群。</p>
           <button v-if="!members.length" class="btn dark" @click="edit(null)">
             <UserPlus :size="16" />添加成员
           </button>
           <div v-else class="ideas">
             <button v-for="p in presets" :key="p.text" @click="fill(p.ask)">
-              <component :is="p.icon" :size="18" />{{ p.text }}<ArrowUpRight :size="16" class="push" />
+              <component :is="p.icon" :size="18" />{{ p.text
+              }}<ArrowUpRight :size="16" class="push" />
             </button>
           </div>
         </section>
@@ -964,10 +1073,13 @@ onBeforeUnmount(() => {
               class="day"
               v-if="
                 !i ||
-                new Date(m.created).toDateString() !== new Date(visible[i - 1].created).toDateString()
+                new Date(m.created).toDateString() !==
+                  new Date(visible[i - 1].created).toDateString()
               "
             >
-              {{ new Date(m.created).toLocaleDateString('zh-CN', { month: 'long', day: 'numeric' }) }}
+              {{
+                new Date(m.created).toLocaleDateString('zh-CN', { month: 'long', day: 'numeric' })
+              }}
             </div>
             <button
               v-if="passed.get(m.batch)?.[0] === m.id"
@@ -990,6 +1102,12 @@ onBeforeUnmount(() => {
               @quote="quoteReply(m)"
               @history="changes?.open($event)"
               @error="error"
+            />
+            <CallChain
+              v-if="!m.step && m.report?.chain && liveChain?.origin?.batch !== m.batch"
+              :chain="m.report.chain"
+              :rows="presentations.get(m.batch)!.rows"
+              @jump="jumpToReply"
             />
             <ReportCard
               v-if="visible[i + 1]?.batch !== m.batch && presentations.get(m.batch)?.origin?.report"
@@ -1030,8 +1148,21 @@ onBeforeUnmount(() => {
             }}</small>
           </div>
           <div v-else class="recipients">
+            <button
+              v-if="workflow"
+              type="button"
+              class="open-review"
+              :disabled="pending || loading"
+              @click="show('workflow')"
+            >
+              <Workflow :size="14" />设置编排 · {{ flow.rules.length }} 监督 ·
+              {{ flow.dependencies.length }} 交接
+            </button>
             <span v-if="native" class="to-tag"><Network :size="14" />总指挥</span>
-            <label class="to-tag native-count" v-if="native && !selected.length && !audience.problem">
+            <label
+              class="to-tag native-count"
+              v-if="native && !selected.length && !audience.problem"
+            >
               <select
                 aria-label="原生子代理数量"
                 v-model.number="nativeCount"
@@ -1046,7 +1177,14 @@ onBeforeUnmount(() => {
               @click.stop="menu = menu === 'mention' ? '' : 'mention'"
               v-if="!selected.length && (!native || members.length)"
             >
-              {{ audience.problem ? '选择成员' : native ? '点名成员' : '@全员'
+              {{
+                audience.problem
+                  ? '选择成员'
+                  : native
+                    ? '点名成员'
+                    : automatic
+                      ? '自动选人'
+                      : '@全员'
               }}<ChevronDown :size="13" />
             </button>
             <button class="to-tag" @click="toggleMember(p.id)" v-for="p in selected" :key="p.id">
@@ -1060,12 +1198,16 @@ onBeforeUnmount(() => {
               <Plus :size="15" />
             </button>
             <small v-if="!valid">{{
+              (workflow && flowIssue) ||
               audience.problem ||
               (native
                 ? '最多点名 10 位成员'
-                : mode === 'parallel'
+                : ['parallel', 'auto'].includes(mode)
                   ? '请先添加成员'
                   : '至少选择两位成员')
+            }}</small>
+            <small v-else-if="mode === 'auto'" class="route-note">{{
+              automatic ? '按任务匹配，或用 @ 点名' : '本轮只由点名成员回答'
             }}</small>
           </div>
           <FileTray
@@ -1086,7 +1228,15 @@ onBeforeUnmount(() => {
             @change="pick"
           />
           <input type="file" hidden ref="documents" multiple @change="pick" />
-          <input type="file" hidden ref="folders" webkitdirectory directory multiple @change="pick" />
+          <input
+            type="file"
+            hidden
+            ref="folders"
+            webkitdirectory
+            directory
+            multiple
+            @change="pick"
+          />
           <textarea
             @paste="paste"
             aria-label="消息"
@@ -1098,9 +1248,13 @@ onBeforeUnmount(() => {
             :placeholder="
               supervised
                 ? '说明目标、不能做的事和验收要求…'
-                : native
-                  ? '输入议题，让总指挥分配任务…'
-                  : '输入消息，按 @ 选择成员…'
+                : workflow
+                  ? '说明任务目标。可在「设置编排」中安排谁监督、谁交接…'
+                  : native
+                    ? '输入议题，让总指挥分配任务…'
+                    : automatic
+                      ? '描述任务，例如“帮我设计订单数据库”…'
+                      : '输入消息，按 @ 选择成员…'
             "
             @input="atInput"
             @keydown.enter.exact="
@@ -1148,8 +1302,16 @@ onBeforeUnmount(() => {
               ><ChevronDown :size="13" />
             </button>
             <div class="space"></div>
-            <small class="cost" v-if="!busy && !supervised">{{
-              native ? (selected.length || nativeCount) + ' 位子代理' : valid ? count + ' 次请求' : ''
+            <small class="cost" v-if="!busy && !supervised && !workflow">{{
+              native
+                ? (selected.length || nativeCount) + ' 位子代理'
+                : automatic && valid
+                  ? members.length === 1
+                    ? '1 人'
+                    : '按需选 1–' + Math.min(members.length, 4) + ' 人'
+                  : valid
+                    ? count + ' 次请求'
+                    : ''
             }}</small>
             <button
               class="send stop"
@@ -1190,6 +1352,9 @@ onBeforeUnmount(() => {
               ><Check :size="16" class="push" v-if="output === opt.id" />
             </button>
             <button @click="show('settings')"><Settings2 :size="15" />设置自动整理字数</button>
+            <p class="export-note">
+              在消息里写“请生成 PPT 和 Excel”即可下载。两种文件与 Word 分开生成。
+            </p>
           </div>
           <div v-if="menu === 'mode'" class="popover">
             <button
@@ -1206,10 +1371,18 @@ onBeforeUnmount(() => {
           </div>
           <div v-if="menu === 'mention'" class="popover mentions" @click.stop>
             <button @click="chooseAll">
-              <UsersRound :size="18" />{{ native ? '自动分配 ' + nativeCount + ' 位临时专家' : '全员'
+              <UsersRound :size="18" />{{
+                native
+                  ? '自动分配 ' + nativeCount + ' 位临时专家'
+                  : mode === 'auto'
+                    ? '按任务自动选人'
+                    : '全员'
               }}<Check v-if="audience.all" class="push" :size="16" />
             </button>
-            <button v-if="native && members.length && members.length <= 10" @click="nameEveryone">
+            <button
+              v-if="members.length && ((native && members.length <= 10) || mode === 'auto')"
+              @click="nameEveryone"
+            >
               <AtSign :size="18" />点名本群全员（{{ members.length }} 人）
             </button>
             <button
@@ -1252,6 +1425,23 @@ onBeforeUnmount(() => {
               ><small>{{ identify(p) }}</small>
               <small v-if="p.access === 'auto'" class="auto-badge">自动读写</small>
               <small v-else-if="p.access === 'develop'" class="auto-badge">完整开发</small>
+              <small v-if="p.shell && p.shell !== 'none'" class="cap-list"
+                >受限 Shell · {{ p.shell === 'read' ? '只读' : '逐次审批' }}</small
+              >
+              <small
+                v-if="p.database && p.database.mode !== 'none'"
+                class="cap-list"
+                :title="p.database.name"
+                >MySQL · {{ p.database.mode === 'read' ? '只读' : '变更需审批' }}</small
+              >
+              <small
+                v-if="p.browser?.mode && p.browser.mode !== 'none'"
+                class="cap-list"
+                :title="p.browser.sites.join('、')"
+              >
+                浏览器 ·
+                {{ { read: '只读', confirm: '逐次确认', auto: '按授权自动' }[p.browser.mode] }}
+              </small>
               <small
                 v-if="p.agent || p.skills?.length"
                 class="cap-list"
@@ -1261,7 +1451,12 @@ onBeforeUnmount(() => {
               ></span
             ><Check v-if="isSelected(p.id)" :size="15" class="push" />
           </button>
-          <button class="icon" :aria-label="'编辑' + p.name" @click="edit(p)" title="编辑或移除成员">
+          <button
+            class="icon"
+            :aria-label="'编辑' + p.name"
+            @click="edit(p)"
+            title="编辑或移除成员"
+          >
             <Ellipsis />
           </button>
         </div>
@@ -1290,13 +1485,26 @@ onBeforeUnmount(() => {
     <div v-if="notice && !modal" class="toast" role="alert">{{ notice }}</div>
     <dialog
       ref="dialog"
-      :class="{ wide: modal === 'library' || modal === 'person', graph: modal === 'supervision' }"
+      :class="{
+        wide: ['library', 'person', 'workflow', 'database'].includes(modal),
+        graph: modal === 'supervision',
+      }"
       @cancel="close"
       @click.self="close"
     >
       <div class="modal-box">
+        <WorkflowEditor
+          v-if="modal === 'workflow'"
+          :people="targets"
+          :initial="flow"
+          :draft="draft"
+          :limit="limits.limit"
+          :saved="settings.needs_review ? [] : settings.rules"
+          @apply="applyFlow"
+          @close="close"
+        />
         <SupervisionEditor
-          v-if="modal === 'supervision'"
+          v-else-if="modal === 'supervision'"
           :members="members"
           :rules="rules"
           :revision="settings.revision"
@@ -1315,10 +1523,21 @@ onBeforeUnmount(() => {
           :count="members.length"
           :catalog="catalog"
           :workspace="workspace"
+          :database="database"
           :owner="user.owner"
           @close="close"
           @save="savePerson"
           @remove="(m) => savePerson(m, true)"
+        />
+        <DatabaseForm
+          v-else-if="modal === 'database' && user.owner"
+          :room="rid"
+          :state="database"
+          :members="members"
+          :busy="busy"
+          @saved="databaseSaved"
+          @close="close"
+          @edit="edit"
         />
         <Library
           v-else-if="modal === 'library'"
@@ -1393,7 +1612,9 @@ onBeforeUnmount(() => {
               </button>
             </div>
             <p>
-              {{ accountError || '复用本机 Codex 登录。聊天记录保存在本机，模型请求会发送至 OpenAI。' }}
+              {{
+                accountError || '复用本机 Codex 登录。聊天记录保存在本机，模型请求会发送至 OpenAI。'
+              }}
             </p>
             <div class="quota" v-for="(q, i) in account?.limits" :key="i">
               <div>

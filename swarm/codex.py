@@ -282,6 +282,7 @@ class Codex:
                     "url": self.bridge_url,
                     "enabled": True,
                     "required": True,
+                    "tool_timeout_sec": 220,
                 }
                 # Only the temporary GPTBot server. Its handler rechecks each
                 # child's identity and live room grant before touching the project.

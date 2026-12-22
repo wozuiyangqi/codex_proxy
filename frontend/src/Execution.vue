@@ -11,7 +11,9 @@ import {
   History,
 } from 'lucide-vue-next'
 import { api, type Step } from './types'
-const props = defineProps<{ steps: Step[]; room: number }>()
+import BrowserActions from './BrowserActions.vue'
+import CommandApproval from './CommandApproval.vue'
+const props = defineProps<{ steps: Step[]; room: number; message: number; live: boolean }>()
 const emit = defineEmits<{ error: [e: unknown]; history: [id: string] }>()
 const expanded = ref(false),
   review = ref<HTMLDialogElement>(),
@@ -42,10 +44,16 @@ const status: Record<string, string> = {
   running: '执行中',
   interrupted: '已中断',
 }
-const icons = { running: LoaderCircle, done: CheckCircle2, skipped: CircleDashed, failed: AlertCircle }
+const icons = {
+  running: LoaderCircle,
+  done: CheckCircle2,
+  skipped: CircleDashed,
+  failed: AlertCircle,
+}
 const problem = computed(
   () =>
-    props.steps.filter((s) => !s.blocked && (s.status === 'failed' || s.status === 'skipped')).length,
+    props.steps.filter((s) => !s.blocked && (s.status === 'failed' || s.status === 'skipped'))
+      .length,
 )
 const blocked = computed(() => props.steps.filter((s) => s.blocked).length)
 const current = computed(() => props.steps.find((s) => s.status === 'running'))
@@ -92,8 +100,11 @@ async function decide(approve: boolean) {
       <li v-for="(s, i) in steps" :key="i" :class="s.status">
         <component :is="icons[s.status]" :size="14" />
         <div>
-          <b>{{ s.title }}</b><span>{{ s.detail || '处理中…' }}</span>
-          <button v-if="s.change" class="step-link" @click="seeChange(s.change)">查看修改记录</button>
+          <b>{{ s.title }}</b><small v-if="s.site">{{ s.site }}</small
+          ><span>{{ s.detail || '处理中…' }}</span>
+          <button v-if="s.change" class="step-link" @click="seeChange(s.change)">
+            查看修改记录
+          </button>
           <small v-if="s.receipt || s.revision"
             >{{ s.receipt ? 'Codex 回执 ' + s.receipt : '' }}
             {{ s.revision ? '版本 ' + s.revision.slice(0, 8) : '' }}</small
@@ -102,6 +113,21 @@ async function decide(approve: boolean) {
         <time>{{ new Date(s.time).toLocaleTimeString('zh-CN', { hour12: false }) }}</time>
       </li>
     </ol>
+    <CommandApproval
+      v-if="steps.some((s) => s.operation)"
+      :steps="steps"
+      :room="room"
+      :live="live"
+      @error="emit('error', $event)"
+    />
+    <BrowserActions
+      v-if="steps.some((s) => s.tool?.startsWith('swarm_browser_'))"
+      :steps="steps"
+      :room="room"
+      :message="message"
+      :live="live"
+      @error="emit('error', $event)"
+    />
     <button class="written" v-if="changes.length" @click="seeChange(changes.at(-1)!.change!)">
       <History :size="14" />{{
         changes.length === 1 ? '查看修改记录' : '查看最近修改 · 本次 ' + changes.length + ' 项'

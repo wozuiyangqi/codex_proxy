@@ -9,8 +9,35 @@ export function oneLine(m, compact, many) {
     m.status === 'done' &&
     m.content &&
     !m.detail &&
-    !m.steps?.some((step) => step.action || step.change || step.status !== 'done')
+    !m.steps?.some(
+      (step) => step.action || step.change || step.shot || step.preview || step.status !== 'done',
+    )
   )
+}
+
+// Offer copies of closed, explicitly labelled code fences only. Chat text cannot start a tool.
+export function sqlBlocks(message, md) {
+  if (
+    !message.step ||
+    message.status !== 'done' ||
+    !/(?:~{3,}|\x60{3,})\s*(?:my)?sql\b/i.test(message.content)
+  )
+    return []
+  const lines = message.content.split(/\r?\n/)
+  return md
+    .parse(message.content, {})
+    .filter((t) => {
+      if (t.type !== 'fence' || !/^(?:my)?sql(?:\s|$)/i.test(t.info.trim()) || !t.content.trim())
+        return false
+      const close = lines[t.map[1] - 1]?.trim()
+      return close && close.length >= t.markup.length && close === t.markup[0].repeat(close.length)
+    })
+    .map((t) => t.content)
+}
+
+export function liveAction(steps) {
+  const active = steps?.filter((s) => s.status === 'running') || []
+  return active.find((s) => s.command_request || s.browser_request) || active[0]
 }
 
 export function undoHint(change) {
@@ -68,7 +95,11 @@ export function liveLabel(message, elapsed) {
     /^等待 \d+ 人核对/.test(message.detail || '')
   )
     return message.detail || '正在核对'
-  const action = message.steps?.find((s) => s.status === 'running')
+  const action = liveAction(message.steps)
+  if (action?.command_request)
+    return action.operation === 'shell' ? '等待你批准受限命令' : '等待你审批数据库操作'
+  if (action?.browser_request)
+    return action.handoff === 'active' ? '等待你交还浏览器' : '等待你确认浏览器操作'
   if (action?.title === '汇报进度') return '等待监督人核对进度'
   if (action) return '正在处理 · ' + action.title
   if (message.detail) return message.detail

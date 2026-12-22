@@ -12,7 +12,18 @@ from fastapi.responses import FileResponse, Response, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 from starlette.background import BackgroundTask
 
-from . import catalog, changes, files, patches, reports, workspace
+from . import (
+    catalog,
+    changes,
+    delivery,
+    files,
+    intent,
+    mysql_work,
+    office,
+    patches,
+    reports,
+    workspace,
+)
 from .db import encode
 
 Kind = Literal["agents", "skills"]
@@ -32,6 +43,16 @@ class Review(BaseModel):
     approve: bool
 
 
+class BrowserDecision(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    decision: Literal["approve", "reject", "takeover"]
+
+
+class CommandDecision(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    approve: bool
+
+
 def file_key(value):
     if not re.fullmatch(r"[a-f0-9]{32}", value):
         raise HTTPException(404, "记录不存在")
@@ -40,6 +61,88 @@ def file_key(value):
 
 def routes(store, Current, Owner, jobs, mutate, send):
     router = APIRouter(prefix="/api")
+    retrying = set()
+
+    @router.get("/rooms/{rid}/database")
+    async def database_state(user: Owner, rid: int):
+        catalog.admin(user)
+        link = mysql_work.connection(store, rid, user.digest)
+        return link.public() if link else {"connected": False}
+
+    @router.put("/rooms/{rid}/database")
+    async def database_connect(user: Owner, rid: int, data: mysql_work.Login):
+        catalog.admin(user)
+        async with mutate:
+            if rid in jobs:
+                raise HTTPException(409, "请先等待本群任务结束，再切换数据库")
+            try:
+                return await mysql_work.bind(store, rid, user.digest, data, user.expires)
+            except ValueError as exc:
+                raise HTTPException(409, str(exc)) from exc
+
+    @router.delete("/rooms/{rid}/database")
+    async def database_disconnect(user: Owner, rid: int):
+        catalog.admin(user)
+        if mysql_work.connection(store, rid, user.digest):
+            store.database_links.pop(rid, None)
+            if (job := jobs.get(rid)) and job.tools and job.session_id == user.digest:
+                job.tools.commands.revoke(database_only=True)
+        return {"connected": False}
+
+    @router.post("/rooms/{rid}/commands/{token}")
+    async def approve_command(user: Owner, rid: int, token: str, data: CommandDecision):
+        catalog.admin(user)
+        job = jobs.get(rid)
+        if not job or not job.tools or job.session_id != user.digest:
+            raise HTTPException(409, "申请已过期或不属于当前登录")
+        try:
+            job.tools.commands.decide(file_key(token), data.approve)
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from exc
+        return {"ok": True}
+
+    def session(rid):
+        job = jobs.get(rid)
+        if not job or not job.tools:
+            raise HTTPException(409, "本次浏览已结束")
+        return job.tools.browser
+
+    @router.post("/rooms/{rid}/browser/{token}")
+    async def browser_action(user: Owner, rid: int, token: str, data: BrowserDecision):
+        try:
+            await session(rid).decide(file_key(token), data.decision)
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from exc
+        return {"ok": True}
+
+    @router.get("/rooms/{rid}/browser/live/{mid}")
+    async def live_screen(user: Owner, rid: int, mid: int):
+        try:
+            frame = await session(rid).shot(mid)
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from exc
+        except (TimeoutError, OSError) as exc:
+            raise HTTPException(409, "暂时无法获取画面") from exc
+        return Response(frame, media_type="image/jpeg")
+
+    @router.get("/rooms/{rid}/browser/shots/{key}")
+    async def saved_screen(user: Owner, rid: int, key: str):
+        path = store.private / "browser-shots" / file_key(key)
+        matches = await store.all(
+            "SELECT t.steps FROM swarm_traces t JOIN messages m ON m.id=t.msg "
+            "WHERE m.room=%s AND t.steps LIKE %s",
+            (rid, f"%{key}%"),
+        )
+        if (
+            not any(
+                s.get("shot") == key and s.get("status") == "done"
+                for t in matches
+                for s in json.loads(t["steps"])
+            )
+            or not path.is_file()
+        ):
+            raise HTTPException(404, "截图不存在")
+        return FileResponse(path, media_type="image/jpeg")
 
     @router.get("/library")
     async def library(user: Current):
@@ -196,6 +299,84 @@ def routes(store, Current, Owner, jobs, mutate, send):
             filename=f"GPTBot-讨论-{str(batch)[:8]}.docx",
             media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
         )
+
+    async def saved_export(rid, batch, kind, revision=None):
+        key = (rid, str(batch))
+        rows = await store.all(
+            "SELECT m.*,s.info FROM messages m JOIN swarm_reports s "
+            "ON m.room=s.room AND m.batch=s.batch WHERE m.room=%s AND m.batch=%s AND m.step=0",
+            key,
+        )
+        if not rows or kind not in intent.requests(rows[0]["content"]):
+            raise HTTPException(404, "没有请求这种文件")
+        user = rows[0]
+        plan = json.loads(user.pop("info"))
+        if revision is not None and plan.get("revision", 1) != revision:
+            if not 1 <= revision < 2**63 - 1:
+                raise HTTPException(404, "文件版本不存在")
+            previous = await store.all(
+                "SELECT previous_report FROM swarm_retry_requests WHERE room=%s AND batch=%s AND revision=%s",
+                (*key, revision + 1),
+            )
+            if not previous:
+                raise HTTPException(404, "文件版本不存在")
+            plan = json.loads(previous[0]["previous_report"])
+        if kind not in plan.get("exports", {}):
+            raise HTTPException(404, "没有请求这种文件")
+        user["report"] = plan
+        return user, plan["exports"][kind]
+
+    @router.get("/rooms/{rid}/reports/{batch}.{kind}")
+    async def export(
+        user: Owner,
+        rid: int,
+        batch: UUID,
+        kind: Literal["pptx", "xlsx"],
+        revision: int | None = None,
+    ):
+        origin, info = await saved_export(rid, batch, kind, revision)
+        if info["status"] != "ready":
+            raise HTTPException(409, "文件尚未准备好")
+        dest = delivery.path(store, rid, str(batch), kind, origin["report"].get("revision", 1))
+        try:
+            await asyncio.to_thread(delivery.rebuild, store, dest, kind)
+        except (OSError, ValueError, KeyError) as exc:
+            raise HTTPException(409, "文件不可用，请重新生成") from exc
+        return FileResponse(
+            dest, filename=f"GPTBot-{str(batch)[:8]}.{kind}", media_type=office.MIME[kind]
+        )
+
+    @router.post("/rooms/{rid}/reports/{batch}.{kind}/retry")
+    async def retry_file(user: Owner, rid: int, batch: UUID, kind: Literal["pptx", "xlsx"]):
+        key = (rid, str(batch))
+        async with mutate:
+            origin, info = await saved_export(rid, batch, kind)
+            if rid in jobs or key in retrying or info["status"] != "error":
+                raise HTTPException(409, "仅能重试生成失败的文件")
+            retrying.add(key)
+        try:
+            rows = await store.all(
+                "SELECT * FROM messages WHERE room=%s AND batch=%s ORDER BY id", key
+            )
+            origin["attachments"] = [
+                json.loads(f["info"])
+                for f in await store.all(
+                    "SELECT info FROM swarm_uploads WHERE room=%s AND msg=%s ORDER BY created,file_id",
+                    (rid, origin["id"]),
+                )
+            ]
+            rows[0] = origin
+            from .engine import history_text
+
+            context = history_text(
+                await store.history(rid, before=origin["id"], limit=60, completed=True)
+            )
+            await delivery.generate(
+                store, rows, lambda room, ev: send(user.id, room, ev), context, only=kind
+            )
+            return origin["report"]
+        finally:
+            retrying.discard(key)
 
     @router.get("/rooms/{rid}/changes")
     async def change_list(user: Owner, rid: int, before: str = ""):

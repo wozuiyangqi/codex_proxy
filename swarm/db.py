@@ -55,7 +55,15 @@ EXTENSIONS = (
     """CREATE TABLE IF NOT EXISTS swarm_shared (
         profile VARCHAR(120) PRIMARY KEY, revision CHAR(64) NOT NULL)""",
 )
-BINDING = {"agent": "", "skills": [], "access": "none", "tests": False}
+BINDING = {
+    "agent": "",
+    "skills": [],
+    "access": "none",
+    "tests": False,
+    "browser": {"mode": "none", "sites": [], "actions": [], "window": False},
+    "shell": "none",
+    "database": {"mode": "none", "name": "", "port": 3306, "user": ""},
+}
 
 
 def encode(data):
@@ -126,6 +134,9 @@ class Store:
         # Grant changes, file commits and rollbacks share a single, short critical section.
         self.change_lock = asyncio.Lock()
         values = config()
+        self.database_links = {}
+        self.ddl_lock = asyncio.Lock()
+        self.internal_db = values.get("MYSQL_DATABASE") or "codex_swarm"
         mode = (values.get("SWARM_STORAGE") or "auto").strip().lower()
         if mode == "auto":
             mode = "mysql" if values.get("MYSQL_PASSWORD") else "sqlite"
@@ -207,9 +218,10 @@ class Store:
                 pending = (await cur.fetchone())["password_hash"] is None
             if pending:
                 await asyncio.to_thread(ensure_setup_code, self.setup_path)
-            from . import reports
+            from . import delivery, reports
 
             await reports.recover(self)
+            await delivery.recover(self)
         except BaseException:
             await self.close()
             raise
@@ -240,6 +252,7 @@ class Store:
         )
 
     async def close(self):
+        self.database_links = {}
         if self.file:
             await self.file.close()
             self.file = None
@@ -380,7 +393,7 @@ class Store:
                 (room,),
             )
             for r in await cur.fetchall():
-                opts = json.loads(r["config"]) | {"access": "none", "tests": False}
+                opts = json.loads(r["config"]) | {"access": "none", "tests": False, "shell": "none"}
                 await cur.execute(
                     "UPDATE swarm_bindings SET config=%s WHERE member_id=%s",
                     (encode(opts), r["id"]),
@@ -508,11 +521,14 @@ class Store:
                 await cur.execute(
                     "SELECT m.status,a.revision,r.revision AS current_revision FROM messages m "
                     "JOIN swarm_attempts a ON a.msg=m.id JOIN swarm_rounds r "
-                    "ON r.room=a.room AND r.batch=a.batch WHERE m.id=%s FOR UPDATE", (m["id"],)
+                    "ON r.room=a.room AND r.batch=a.batch WHERE m.id=%s FOR UPDATE",
+                    (m["id"],),
                 )
                 attempt = await cur.fetchone()
-                if attempt and (attempt["status"] not in ("queued", "running")
-                                or attempt["revision"] != attempt["current_revision"]):
+                if attempt and (
+                    attempt["status"] not in ("queued", "running")
+                    or attempt["revision"] != attempt["current_revision"]
+                ):
                     return False
             await cur.execute(
                 """UPDATE messages SET content=%(content)s, status=%(status)s, detail=%(detail)s,
@@ -521,7 +537,19 @@ class Store:
                 {k: v for k, v in m.items() if k not in ("steps", "attachments", "report")},
             )
             if m.get("steps"):
+                # An approval ticket and the proposed form input are live-only.
+                # They must not outlive the operation in a trace or backup.
+                steps = []
+                for step in m["steps"]:
+                    if "browser_request" in step or "command_request" in step:
+                        step = {
+                            k: v
+                            for k, v in step.items()
+                            if k not in ("browser_request", "command_request", "expires", "handoff")
+                        }
+                        step["detail"] = "等待本次操作确认"
+                    steps.append(step)
                 await cur.execute(
                     "REPLACE INTO swarm_traces(msg,steps) VALUES(%s,%s)",
-                    (m["id"], encode(m["steps"])),
+                    (m["id"], encode(steps)),
                 )

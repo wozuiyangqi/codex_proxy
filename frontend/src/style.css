@@ -724,6 +724,10 @@ main {
   overflow: auto;
   max-height: 80px;
 }
+.recipients .route-note {
+  color: #81727b;
+  font-size: 12px;
+}
 .to-tag {
   font-size: 12px;
   line-height: 1.6;
@@ -841,6 +845,14 @@ main {
 }
 .popover small {
   white-space: normal;
+}
+.export-note {
+  margin: 5px 10px;
+  padding-top: 8px;
+  border-top: 1px solid var(--line);
+  color: #766970;
+  font-size: 12px;
+  line-height: 1.6;
 }
 .mentions .bot {
   width: 26px;
@@ -1413,6 +1425,11 @@ dialog.wide {
   background: #e9f4ed;
   color: var(--green);
   border-radius: 9px;
+}
+@media (max-width: 1160px) {
+  .bar .header-tool span {
+    max-width: 64px;
+  }
 }
 .pick .cap-list {
   font-size: 10px;

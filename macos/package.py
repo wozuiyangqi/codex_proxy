@@ -15,7 +15,7 @@ sys.path.insert(0, str(project))
 from swarm.migration import MYSQL_TABLES  # noqa: E402
 
 RUNTIME_PACKAGES = """aiomysql annotated-doc annotated-types anyio certifi cffi click cryptography defusedxml
-fastapi h11 idna lxml markdown-it-py mdurl opentelemetry-api packaging pillow pycparser pydantic pydantic-core
+fastapi h11 httpx httpcore idna lxml markdown-it-py mdurl opentelemetry-api packaging pillow pycparser pydantic pydantic-core
 pymysql pypdf python-docx python-dotenv python-multipart pyyaml starlette tomlkit typing-inspection
 typing-extensions uvicorn websockets""".split()
 
@@ -125,6 +125,9 @@ def assemble(destination):
         )
     shutil.copy2(project / "macos/server.py", destination / "server.py")
     (destination / "swarm").mkdir()
+    (destination / "swarm/templates").mkdir()
+    for master in ("presentation.pptx", "workbook.xlsx"):
+        shutil.copy2(project / "swarm/templates" / master, destination / "swarm/templates" / master)
     for src in (project / "swarm").glob("*.py"):
         if src.name != "probe.py":
             shutil.copy2(src, destination / "swarm" / src.name)

@@ -54,7 +54,12 @@ onBeforeUnmount(() => window.removeEventListener('swarm-folder', selected))
         placeholder="/Users/用户名/项目目录"
         maxlength="1600"
     /></label>
-    <button type="button" class="plain" v-if="nativeHost()" @click="nativeHost().postMessage('folder')">
+    <button
+      type="button"
+      class="plain"
+      v-if="nativeHost()"
+      @click="nativeHost().postMessage('folder')"
+    >
       <FolderOpen :size="16" />从访达选择目录
     </button>
     <section v-if="workspace && members.length" class="grants">
@@ -80,12 +85,14 @@ onBeforeUnmount(() => window.removeEventListener('swarm-folder', selected))
     <div class="guard">
       <ShieldCheck :size="18" />
       <p>
-        成员默认没有权限。修改前自动备份，遇到冲突会停止写入。更换或解绑目录会撤销本群成员权限，待处理申请会过期。
+        成员默认没有权限。修改前自动备份，遇到冲突会停止写入。更换或解绑目录会撤销项目和受限 Shell
+        权限，待处理的文件申请会过期。数据库权限单独管理。
       </p>
     </div>
     <div class="modal-foot">
       <button type="button" class="plain warn" @click="save('')" v-if="workspace">解除绑定</button
-      ><span class="space"></span> <button type="button" class="btn" @click="emit('close')">取消</button
+      ><span class="space"></span>
+      <button type="button" class="btn" @click="emit('close')">取消</button
       ><button class="btn dark" :disabled="busy || !path || path === workspace">绑定目录</button>
     </div>
   </form>

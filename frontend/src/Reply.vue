@@ -1,11 +1,12 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
-import { Check, Copy, Info, Square, Reply, ChevronDown } from 'lucide-vue-next'
+import { Check, Copy, Info, Square, Reply, ChevronDown, Download } from 'lucide-vue-next'
 import MarkdownIt from 'markdown-it'
 import hljs from 'highlight.js/lib/common'
 import DOMPurify from 'dompurify'
 import type { Message, Question } from './types'
-import { oneLine, excerpt } from './presentation.js'
+import { saveBlob } from './types'
+import { oneLine, excerpt, sqlBlocks } from './presentation.js'
 import Avatar from './Avatar.vue'
 import Execution from './Execution.vue'
 import SupervisionCheck from './SupervisionCheck.vue'
@@ -26,7 +27,8 @@ const expanded = ref(false)
 const dense = computed(() => oneLine(m.value, props.compact, props.many))
 const snippet = computed(() => excerpt(m.value, props.questions))
 const fold = computed(
-  () => dense.value || (!!props.compact && (m.value.content.length > 180 || snippet.value.followup)),
+  () =>
+    dense.value || (!!props.compact && (m.value.content.length > 180 || snippet.value.followup)),
 )
 const time = computed(() =>
   new Date(m.value.created).toLocaleTimeString('zh-CN', {
@@ -56,6 +58,13 @@ const html = computed(() =>
     FORBID_TAGS: ['img', 'svg', 'form', 'style'],
   }),
 )
+const scripts = computed<string[]>(() => sqlBlocks(m.value, md))
+function saveSql(sql: string, index: number) {
+  saveBlob(
+    new Blob([sql], { type: 'text/plain;charset=utf-8' }),
+    m.value.name + '-' + m.value.id + '-' + (index + 1) + '.sql',
+  )
+}
 async function copy() {
   try {
     await navigator.clipboard.writeText(m.value.content)
@@ -122,12 +131,22 @@ async function copy() {
           @click="$emit('stop')"
           :aria-label="m.step === 4 ? '停止' + m.name + '的监督及依赖执行' : '停止' + m.name"
         >
-          <Square :size="12" />{{ m.step === 4 ? '停止监督' : m.step >= 5 ? '停止该成员' : '停止' }}
+          <Square :size="12" />{{
+            m.step === 4
+              ? '停止监督'
+              : m.step === 8
+                ? '停止本轮'
+                : m.step >= 5
+                  ? '停止该成员'
+                  : '停止'
+          }}
         </button>
       </div>
       <Execution
         v-if="m.steps?.length"
         :steps="m.steps"
+        :message="m.id"
+        :live="m.status === 'running'"
         :room="m.room"
         @history="$emit('history', $event)"
         @error="$emit('error', $event)"
@@ -157,6 +176,15 @@ async function copy() {
         {{ m.detail }}
       </div>
       <div class="actions" v-if="m.status !== 'queued' && m.status !== 'running'">
+        <button
+          class="plain"
+          v-for="(sql, i) in scripts"
+          :key="i"
+          @click="saveSql(sql, i)"
+          title="只保存 SQL 文件，不执行"
+        >
+          <Download :size="14" />保存 SQL{{ scripts.length > 1 ? ' ' + (i + 1) : '' }}
+        </button>
         <button
           v-if="m.content"
           @click="copy"

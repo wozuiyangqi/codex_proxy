@@ -75,8 +75,9 @@ class Session:
 
 
 class Accounts:
-    def __init__(self, store):
+    def __init__(self, store, jobs=None):
         self.store = store
+        self.jobs = jobs if jobs is not None else {}
         self.router = APIRouter(prefix="/api/auth")
         self.router.get("/status")(self.status)
         for name in ("setup", "login", "logout", "create", "password"):
@@ -131,6 +132,13 @@ class Accounts:
         queue.put_nowait(code)
 
     def disconnect(self, *, uid=None, key=None):
+        for job in list(self.jobs.values()):
+            if uid == OWNER or key and getattr(job, "session_id", None) == key:
+                if command_gate := getattr(getattr(job, "tools", None), "commands", None):
+                    command_gate.revoke()
+        for room, link in list(getattr(self.store, "database_links", {}).items()):
+            if uid == OWNER or link.session == key:
+                self.store.database_links.pop(room, None)
         for queue, session in self.subscribers.copy().items():
             if session.id == uid or session.digest == key:
                 self.subscribers.pop(queue)
