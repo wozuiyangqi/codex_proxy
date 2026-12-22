@@ -61,9 +61,11 @@ if __name__ == "__main__":
     runtime = root / "runtime"
     if Path(sys.prefix).resolve() != runtime:
         raise RuntimeError("未加载应用内置解释器")
+    # macOS may give the interpreter and the script different aliases for the same directory.
+    library_paths = [Path(p).resolve() for p in sys.path]
     sys.path[:] = [
         str(root),
-        *(p for p in sys.path if Path(p).is_relative_to(runtime)),
+        *(str(p) for p in library_paths if p.is_relative_to(runtime)),
         str(
             runtime
             / "lib"

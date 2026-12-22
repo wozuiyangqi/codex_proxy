@@ -1,6 +1,6 @@
 # GPTBot 用户手册
 
-适用于 GPTBot 1.5.0 的 Mac 版和网页版 · [下载离线 PDF](https://github.com/wozuiyangqi/codex_proxy/raw/refs/heads/main/docs/GPTBot-User-Guide.pdf) · [返回项目首页](../README.md)
+适用于 GPTBot 1.5 系列的 Mac 版和网页版 · [下载离线 PDF](https://github.com/wozuiyangqi/codex_proxy/raw/refs/heads/main/docs/GPTBot-User-Guide.pdf) · [返回项目首页](../README.md)
 
 用一次“订单导出”评审，试试让后端工程师给出实现方案、测试工程师补充验收方法，再把讨论保存成 Word。前五节只需要群聊功能，无需绑定项目目录。
 

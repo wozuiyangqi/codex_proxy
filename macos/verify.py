@@ -42,11 +42,12 @@ def verify(app):
     if len(checks) < len(binaries):
         raise RuntimeError("Too few load commands")
     print(f"{len(binaries)} binaries, {len(checks)} checks, no external runtime dependencies")
-    command = [interpreter, "-I", "-B", "-S"]
+    flags = ["-I", "-B", "-S"]
     clean = {"PATH": "/usr/bin:/bin", "LANG": "zh_CN.UTF-8", "SWARM_CLEAN_INSTALL": "1"}
     subprocess.run(
         [
-            *command,
+            interpreter,
+            *flags,
             "-c",
             """
 import sys,curses,readline,sqlite3,ssl
@@ -74,15 +75,21 @@ print("Embedded Python",sys.version.split()[0], "SQLite, ncurses, JPEG, ASGI, Wo
     pdf.add_blank_page(width=200, height=200)
     buf = io.BytesIO()
     pdf.write(buf)
+    # Foundation can launch Python via /tmp while passing /private/tmp to server.py.
+    with tempfile.TemporaryDirectory() as folder:
+        alias = Path(folder) / "Service"
+        alias.symlink_to(service.resolve(), target_is_directory=True)
+        for executable in (interpreter, alias / "runtime/bin/python"):
+            output = subprocess.check_output(
+                [executable, *flags, service / "server.py", "--extract-pdf"],
+                input=buf.getvalue(),
+                env=clean,
+            )
+            if output != b"\n":
+                raise RuntimeError("Unexpected text from a single blank PDF page")
+    print("PDF worker OK with direct and symlinked paths")
     subprocess.run(
-        [*command, service / "server.py", "--extract-pdf"],
-        input=buf.getvalue(),
-        env=clean,
-        check=True,
-    )
-    print("PDF worker OK")
-    subprocess.run(
-        [*command, project / "macos/verify_workspace.py", service],
+        [interpreter, *flags, project / "macos/verify_workspace.py", service],
         env=clean,
         check=True,
     )
