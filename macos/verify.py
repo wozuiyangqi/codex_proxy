@@ -1,0 +1,97 @@
+"""Validate the arm64 release, including a copy extracted into a path with spaces."""
+
+import io
+import os
+import subprocess
+import tempfile
+from pathlib import Path
+
+from pypdf import PdfWriter
+
+from .package import links, project
+
+
+def verify(app):
+    subprocess.run(["codesign", "--verify", "--deep", "--strict", app], check=True)
+    paths = list(app.rglob("*"))
+    for p in paths:
+        if p.name in {
+            ".env",
+            "auth.json",
+            "init.sql",
+            ".runtime",
+            "owner-setup.txt",
+            "__pycache__",
+        } or p.suffix in {".db", ".sqlite", ".sqlite3"}:
+            raise RuntimeError("Unexpected private file: " + p.name)
+        if p.is_symlink() and not p.resolve(strict=True).is_relative_to(app):
+            raise RuntimeError("Unexpected external link: " + p.name)
+    service = app / "Contents/Resources/Service"
+    runtime = service / "runtime"
+    interpreter = runtime / "bin/python"
+    binaries = [app / "Contents/MacOS/GPTBot", interpreter] + [
+        p for p in paths if p.suffix in {".dylib", ".so"} and not p.is_symlink()
+    ]
+    names = {p.name for p in paths if p.is_file()}
+    checks = list(links(binaries))
+    for binary, cmd, ref in checks:
+        if ref.startswith(("/System/", "/usr/lib/")):
+            continue
+        if not ref.startswith("@") or (cmd != "LC_RPATH" and Path(ref).name not in names):
+            raise RuntimeError(f"{binary.name} relies on external {ref}")
+    if len(checks) < len(binaries):
+        raise RuntimeError("Too few load commands")
+    print(f"{len(binaries)} binaries, {len(checks)} checks, no external runtime dependencies")
+    command = [interpreter, "-I", "-B", "-S"]
+    clean = {"PATH": "/usr/bin:/bin", "LANG": "zh_CN.UTF-8", "SWARM_CLEAN_INSTALL": "1"}
+    subprocess.run(
+        [
+            *command,
+            "-c",
+            """
+import sys,curses,readline,sqlite3,ssl
+from pathlib import Path
+service = Path(sys.argv[1]).resolve()
+runtime = service / "runtime"
+assert Path(sys.prefix).resolve()==runtime
+sys.path.insert(0,str(service))
+sys.path.append(str(next((runtime/"lib").glob("python*/site-packages"))))
+from swarm.api import app
+from swarm.reports import render
+from PIL import Image
+import io
+data = io.BytesIO()
+Image.new("RGB",(10,10),"pink").save(data,format="JPEG")
+assert len(render([dict(created=0, role="验证", detail="", content="测试")])) > 30000
+print("Embedded Python",sys.version.split()[0], "SQLite, ncurses, JPEG, ASGI, Word OK")
+""",
+            str(service),
+        ],
+        env=clean,
+        check=True,
+    )
+    pdf = PdfWriter()
+    pdf.add_blank_page(width=200, height=200)
+    buf = io.BytesIO()
+    pdf.write(buf)
+    subprocess.run(
+        [*command, service / "server.py", "--extract-pdf"],
+        input=buf.getvalue(),
+        env=clean,
+        check=True,
+    )
+    print("PDF worker OK")
+    subprocess.run(
+        [*command, project / "macos/verify_workspace.py", service],
+        env=clean,
+        check=True,
+    )
+
+
+if __name__ == "__main__":
+    dist = project / "dist"
+    subprocess.run(["shasum", "-a", "256", "-c", "SHA256SUMS"], cwd=dist, check=True)
+    with tempfile.TemporaryDirectory(prefix="GPTBot macOS ") as root:
+        dest = Path(os.path.realpath(root))
+        subprocess.run(["ditto", "-x", "-k", dist / "GPTBot-macOS-arm64.zip", dest], check=True)
+        verify(dest / "GPTBot.app")

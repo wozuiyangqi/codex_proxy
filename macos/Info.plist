@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleName</key><string>GPTBot</string>
+<key>CFBundleDisplayName</key><string>GPTBot</string>
+<key>CFBundleIdentifier</key><string>local.codexswarm.chat</string>
+<key>CFBundleExecutable</key><string>GPTBot</string>
+<key>CFBundleIconFile</key><string>GPTBot.icns</string>
+<key>CFBundleVersion</key><string>6</string>
+<key>CFBundleShortVersionString</key><string>1.4.0</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+<key>CFBundleDevelopmentRegion</key><string>zh_CN</string>
+<key>LSMinimumSystemVersion</key><string>14.0</string>
+<key>NSHighResolutionCapable</key><true/>
+<key>NSAppTransportSecurity</key><dict><key>NSAllowsLocalNetworking</key><true/></dict>
+<key>NSDesktopFolderUsageDescription</key><string>按你的授权读写项目文件、读取附件或保存文档。</string>
+<key>NSDocumentsFolderUsageDescription</key><string>按你的授权读写项目文件、读取附件或保存文档。</string>
+<key>NSDownloadsFolderUsageDescription</key><string>按你的授权读写项目文件、读取附件或保存文档。</string>
+</dict></plist>

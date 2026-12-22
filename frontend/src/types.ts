@@ -1,0 +1,164 @@
+export type Room = {
+  id: number
+  scenario: string
+  name: string
+  updated: number
+  size: number
+  preview: string | null
+  busy: boolean
+}
+export type Output = 'auto' | 'inline' | 'word'
+export type Question = { member: number | null; name: string; text: string }
+export type Report = {
+  output: Output
+  predicted: boolean
+  status: 'planning' | 'inline' | 'preparing' | 'ready' | 'error'
+  chars: number
+  replies: number
+  questions: Question[]
+  partial: boolean
+  size: number
+  single: number
+  total: number
+}
+export type Attachment = {
+  id: string
+  path: string
+  size: number
+  kind: 'image' | 'text' | 'binary'
+  note: string
+  chars?: number
+}
+export type Step = {
+  time: number
+  kind: 'agent' | 'skill' | 'tool' | 'supervision'
+  executor?: string
+  source?: number
+  number?: number
+  decision?: 'pass' | 'correct' | 'pause'
+  title: string
+  detail: string
+  duration?: number
+  status: 'running' | 'done' | 'skipped' | 'failed'
+  action?: string
+  change?: string
+  automatic?: boolean
+  blocked?: boolean
+  call?: string
+  receipt?: string
+  revision?: string
+}
+export type Profile = {
+  name: string
+  description: string
+  revision: string
+  shared: boolean
+  model: string
+  effort: string
+  instructions?: string
+  source?: string
+}
+export type Catalog = { agents: Profile[]; skills: Profile[]; editable: boolean; warnings: string[] }
+export type Member = {
+  room?: number
+  agent: string
+  skills: string[]
+  access: 'none' | 'read' | 'propose' | 'auto' | 'develop'
+  tests: boolean
+  id: number
+  name: string
+  role: string
+  prompt: string
+  avatar: number
+  model: string
+  effort: string
+}
+export type Message = {
+  steps?: Step[]
+  attachments?: Attachment[]
+  report?: Report
+  id: number
+  room: number
+  batch: string
+  step: number
+  member: number | null
+  name: string
+  role: string
+  avatar: number
+  content: string
+  status: 'queued' | 'running' | 'done' | 'stopped' | 'failed'
+  detail: string
+  created: number
+  model: string
+  thread_id: string | null
+  turn_id: string | null
+  chunks: number
+}
+export type Account = {
+  plan: string
+  models: { id: string; label: string; default: boolean; efforts: string[] }[]
+  limits: { usedPercent: number; windowDurationMins: number; resetsAt: number }[]
+}
+export type Mode = 'parallel' | 'review' | 'debate' | 'native' | 'supervise'
+export type User = { id: number; username: string; owner: boolean }
+export type Scenario = {
+  key: string
+  name: string
+  role: string
+  roles: string[]
+  examples: { text: string; ask: string }[]
+}
+let identity = 0
+export function setIdentity(id: number) {
+  identity = id
+}
+async function request(path: string, method = 'GET', body?: unknown, binary = false) {
+  const viewer = identity
+  const res = await fetch('/api' + path, {
+    method,
+    headers: {
+      'X-Swarm-Local': '1',
+      ...(body instanceof FormData ? {} : { 'Content-Type': 'application/json' }),
+      ...(viewer ? { 'X-Swarm-User': String(viewer) } : {}),
+    },
+    body: body instanceof FormData ? body : body ? JSON.stringify(body) : undefined,
+  })
+  if (viewer !== identity) throw new Error('登录用户已变更')
+  if (!res.ok) {
+    if (res.status === 401 && viewer) window.dispatchEvent(new Event('swarm-logout'))
+    const detail = (await res.json().catch(() => ({}))).detail
+    throw new Error(
+      typeof detail === 'string'
+        ? detail
+        : res.status === 422
+          ? '请检查输入长度、昵称和选项'
+          : '连接异常，请检查本机服务',
+    )
+  }
+  const result = await (binary ? res.blob() : res.json())
+  if (viewer !== identity) throw new Error('登录用户已变更')
+  return result
+}
+export const api = (path: string, method = 'GET', body?: unknown) => request(path, method, body)
+export const blob = (path: string): Promise<Blob> => request(path, 'GET', undefined, true)
+export async function download(path: string, filename: string) {
+  const data = await blob(path)
+  const url = URL.createObjectURL(data)
+  const link = document.createElement('a')
+  link.download = filename.replace(/[\\/:*?"<>|]/g, '_')
+  link.href = url
+  document.body.appendChild(link)
+  link.click()
+  link.remove()
+  setTimeout(() => URL.revokeObjectURL(url), 60000)
+}
+export function bytes(length: number) {
+  return length >= 1048576
+    ? (length / 1048576).toFixed(1) + ' MB'
+    : length >= 1024
+      ? (length / 1024).toFixed(1) + ' KB'
+      : length + ' B'
+}
+export function nativeHost() {
+  return (window as any).webkit?.messageHandlers?.swarm
+}

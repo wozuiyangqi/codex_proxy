@@ -221,3 +221,33 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# GPTBot local data, credentials and databases
+.runtime/
+init.sql
+*.dump
+*.bak
+.env.*
+!.env.example
+owner-setup.txt
+auth.json
+*.sqlite
+*.sqlite-*
+*.sqlite3
+*.sqlite3-*
+*.db
+*.db-*
+*.sql.gz
+*.log.*
+
+# Editors, macOS and build outputs
+.idea/
+.vscode/
+.DS_Store
+._*
+node_modules/
+*.tsbuildinfo
+*.app/
+*.zip
+*.dmg
+*.pkg
