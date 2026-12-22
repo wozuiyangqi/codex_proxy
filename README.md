@@ -1,8 +1,12 @@
 # GPTBot
 
+**[中文图文手册](docs/user-guide.md)** · [下载离线 PDF](https://github.com/wozuiyangqi/codex_proxy/raw/refs/heads/main/docs/GPTBot-User-Guide.pdf) · [试发第一条消息](docs/user-guide.md#点名提问)
+
 GPTBot 是本地多代理群聊，提供网页和 macOS 应用。可以点名不同角色并行回答、互相评审或由总指挥派生子代理。每位成员可以绑定一个 Agent 和多个 Skill，并单独设置项目权限。开启「自动读写」后，可以直接新建目录和文件、修改文本、下载备份与回滚。长讨论自动整理成一份可编辑的 Word 文档。
 
 每个本地账号拥有独立的群聊、成员、消息、附件、文档和字数设置。所有账号共用这台机器已登录的 Codex。**无需 OpenAI API Key**。问答需要联网并消耗会员额度。提问、相关上下文、角色指令、附件清单以及模型实际读取的图片、文件内容、Skill 和自动检查输出会发给 OpenAI。只选择你有权提供的资料。
+
+[![GPTBot 群聊示例。小栈给出订单导出方案，阿梨列出验收方法。](docs/screenshots/parallel-replies.png)](docs/user-guide.md#点名提问)
 
 ## 直接打开 Mac 应用
 
