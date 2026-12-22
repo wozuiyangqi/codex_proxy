@@ -12,7 +12,7 @@
 
 先确认同一位系统用户已在本机 Codex 登录 ChatGPT。GPTBot 的本地账号用于区分群聊和文件，这台电脑上的 GPTBot 用户共用已登录的 Codex 和会员额度。
 
-**拿到 Mac 应用后**，将 `GPTBot.app` 拖到「应用程序」并打开。当前安装包适用于 Apple Silicon 芯片、macOS 14 及以上系统，内置本地数据库，无需另装 MySQL。安装包只做了本地签名，换一台 Mac 可能会遇到来源验证。只有源码时，请先看[构建步骤](../README.md#从源码构建-macos-应用)。
+**[下载 Mac 应用](https://github.com/wozuiyangqi/codex_proxy/releases/latest/download/GPTBot-macOS-arm64.zip)**，解压后把 `GPTBot.app` 拖到「应用程序」并打开。适用于运行 macOS 14 或更高版本的 Apple 芯片 Mac。应用内置本地数据库，无需另装 MySQL。应用使用本地签名，首次打开前请查看[版本说明与校验文件](https://github.com/wozuiyangqi/codex_proxy/releases/latest)。需要自行编译时可看[构建步骤](../README.md#从源码构建-macos-应用)。
 
 1. 看到「设置管理员」后，点 **填入本机初始化码**。
 2. 输入自选的本地用户名和 8 至 128 位密码，点 **创建账号并进入**。

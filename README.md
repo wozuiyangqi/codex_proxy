@@ -1,6 +1,6 @@
 # GPTBot
 
-**[中文图文手册](docs/user-guide.md)** · [下载离线 PDF](https://github.com/wozuiyangqi/codex_proxy/raw/refs/heads/main/docs/GPTBot-User-Guide.pdf) · [试发第一条消息](docs/user-guide.md#点名提问) · [配置多人实时监督](docs/user-guide.md#多人实时监督)
+**[下载 Mac 版（Apple 芯片）](https://github.com/wozuiyangqi/codex_proxy/releases/latest/download/GPTBot-macOS-arm64.zip)** · [版本说明与校验文件](https://github.com/wozuiyangqi/codex_proxy/releases/latest) · **[中文图文手册](docs/user-guide.md)** · [下载离线 PDF](https://github.com/wozuiyangqi/codex_proxy/raw/refs/heads/main/docs/GPTBot-User-Guide.pdf) · [试发第一条消息](docs/user-guide.md#点名提问) · [配置多人实时监督](docs/user-guide.md#多人实时监督)
 
 GPTBot 是本地多代理群聊，提供网页和 macOS 应用。可以点名不同角色并行回答、互相评审或由总指挥派生子代理。每位成员可以绑定一个 Agent 和多个 Skill，并单独设置项目权限。开启「自动读写」后，可以直接新建目录和文件、修改文本、下载备份与回滚。长讨论自动整理成一份可编辑的 Word 文档。
 
@@ -10,9 +10,9 @@ GPTBot 是本地多代理群聊，提供网页和 macOS 应用。可以点名不
 
 ## 直接打开 Mac 应用
 
-仓库只提供源码。需要安装包时，请先[从源码构建 macOS 应用](#从源码构建-macos-应用)。
+需要配备 **Apple 芯片（M 系列）** 且运行 **macOS 14 或更高版本** 的 Mac。[下载 ZIP](https://github.com/wozuiyangqi/codex_proxy/releases/latest/download/GPTBot-macOS-arm64.zip)，解压后把 `GPTBot.app` 拖到「应用程序」。[发布页](https://github.com/wozuiyangqi/codex_proxy/releases/latest)还提供离线手册和校验文件。需要自行编译时可查看[构建步骤](#从源码构建-macos-应用)。
 
-1. 在 Apple Silicon Mac 上使用 `dist/GPTBot.app`，或解压 `GPTBot-macOS-arm64.zip` 后将应用拖进「应用程序」。目标系统为 macOS 14 及以上。本机使用本地临时签名，尚未做 Apple 开发者签名与公证，其他 Mac 可能要求验证来源。请先核对来源和 `dist/SHA256SUMS`。
+1. 本包使用本地签名，尚未经过 Apple Developer ID 签名和公证。首次打开若提示无法验证开发者，请先核对来源和 [SHA256SUMS](https://github.com/wozuiyangqi/codex_proxy/releases/latest/download/SHA256SUMS)，再参阅 [Apple 官方说明](https://support.apple.com/zh-cn/102445)。
 2. 确保同一个系统用户已在 Codex 登录 ChatGPT。应用包含自己的 Python、前端和 SQLite，普通群聊无须另装 Python、Conda、Node 或 MySQL。Codex 仍需在本机可用。
 3. 首次启动点「填入本机初始化码」，设置本地管理员用户名和密码。新安装会创建 7 个岗位群，安装包不含个人消息、账号、密码、原项目 `.env`、`init.sql` 或 Codex 登录资料。
 4. 点右上角「能力库」，再编辑群成员绑定 Agent 和 Skill。把讨论模式切成「原生蜂群」并点名已配置成员。可用回形针添加截图、文档或文件夹，保持「自动整理」发送。短答直接阅读，长答在本轮底部下载 Word。
