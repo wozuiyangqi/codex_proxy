@@ -10,6 +10,8 @@ import tempfile
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from .programs import MAVEN_CALL_SECONDS
+
 MAX_NATIVE = 10
 
 
@@ -282,7 +284,9 @@ class Codex:
                     "url": self.bridge_url,
                     "enabled": True,
                     "required": True,
-                    "tool_timeout_sec": 220,
+                    "tool_timeout_sec": (
+                        MAVEN_CALL_SECONDS + 5 if "swarm_maven" in self.bridge_writes else 220
+                    ),
                 }
                 # Only the temporary GPTBot server. Its handler rechecks each
                 # child's identity and live room grant before touching the project.

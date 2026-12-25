@@ -80,7 +80,7 @@ const labels = {
 export function stagesFor(chain, rows, active) {
   const { mode, people, workers, rules, dependencies } = chain
   const leader = { name: '总指挥', id: null }
-  const latest = [...rows].reverse()
+  const latest = mode === 'maven' ? rows : [...rows].reverse()
   const names = (ids) =>
     people
       .filter((p) => ids.includes(p.id))
@@ -115,10 +115,16 @@ export function stagesFor(chain, rows, active) {
         : '未启动'
     const running = liveAction(row?.steps)
     if (state === 'running') {
-      if (running?.command_request)
-        label = running.operation === 'shell' ? '等待命令审批' : '等待数据库审批'
-      else if (running?.browser_request)
-        label = running.handoff === 'active' ? '接管中' : '等待确认'
+      if (mode === 'maven' && row.detail) label = row.detail
+      else if (running?.awaiting_screen) label = '等待窗口操作确认'
+      else if (running?.command_request)
+        label =
+          running.operation === 'ssh'
+            ? '等待 SSH 审批'
+            : running.operation === 'shell'
+              ? '等待命令审批'
+              : '等待数据库审批'
+      else if (running?.browser_request) label = running.handoff === 'active' ? '接管中' : '等待确认'
       else if (checks.some((c) => c.status === 'running')) label = '监督核对中'
       else if (running) label = running.title
       else if (row.step === 6) label = '纠偏执行中'
@@ -139,7 +145,8 @@ export function stagesFor(chain, rows, active) {
       checks: checks.length,
       correction: row?.step === 6,
       primary: kind === 'work' && id === chain.primary,
-      pending: !!(running?.browser_request || running?.command_request),
+      pending: !!(running?.browser_request || running?.command_request || running?.awaiting_screen),
+      screen: !!running?.awaiting_screen,
       command: !!running?.command_request,
     }
   }
@@ -173,7 +180,7 @@ export function stagesFor(chain, rows, active) {
   } else {
     const review = mode === 'review' || mode === 'debate'
     stage(
-      review ? '首轮' : '并行',
+      mode === 'maven' ? '逐模块验收' : review ? '首轮' : '并行',
       people.map((p) => node(p, [1])),
     )
     if (review)

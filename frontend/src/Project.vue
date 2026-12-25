@@ -85,8 +85,8 @@ onBeforeUnmount(() => window.removeEventListener('swarm-folder', selected))
     <div class="guard">
       <ShieldCheck :size="18" />
       <p>
-        成员默认没有权限。修改前自动备份，遇到冲突会停止写入。更换或解绑目录会撤销项目和受限 Shell
-        权限，待处理的文件申请会过期。数据库权限单独管理。
+        成员默认没有权限。修改前自动备份，遇到冲突会停止写入。更换或解绑目录会撤销项目、受限
+        Shell、Maven、Conda 和 SSH 权限，待处理的文件申请会过期。数据库权限单独管理。
       </p>
     </div>
     <div class="modal-foot">

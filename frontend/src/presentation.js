@@ -37,7 +37,7 @@ export function sqlBlocks(message, md) {
 
 export function liveAction(steps) {
   const active = steps?.filter((s) => s.status === 'running') || []
-  return active.find((s) => s.command_request || s.browser_request) || active[0]
+  return active.find((s) => s.command_request || s.browser_request || s.awaiting_screen) || active[0]
 }
 
 export function undoHint(change) {
@@ -88,6 +88,7 @@ export function excerpt(message, questions) {
 
 export function liveLabel(message, elapsed) {
   if (message.status === 'queued') return '排队中'
+  if (message.model === 'Maven' && message.detail) return message.detail
   if (
     message.step === 7 ||
     message.detail?.includes('正在重试') ||
@@ -96,6 +97,8 @@ export function liveLabel(message, elapsed) {
   )
     return message.detail || '正在核对'
   const action = liveAction(message.steps)
+  if (action?.awaiting_screen) return '等待你确认窗口操作'
+  if (action?.command_request && action.operation === 'ssh') return '等待你审批 SSH 命令'
   if (action?.command_request)
     return action.operation === 'shell' ? '等待你批准受限命令' : '等待你审批数据库操作'
   if (action?.browser_request)

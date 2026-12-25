@@ -3,15 +3,19 @@
 import asyncio
 import json
 import re
+import ssl
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from typing import Literal
 
 import aiomysql
+import certifi
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, model_validator
 from pymysql import MySQLError
+from pymysql.constants import CLIENT
 
 from .db import now
+from .devtools import hostname
 from .schema_sql import parse as parse
 from .schema_sql import quoted
 
@@ -20,7 +24,7 @@ BLOCKED = {"mysql", "sys", "information_schema", "performance_schema", "codex_sw
 
 def validate_target(name, user):
     if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,63}", name) or name.casefold() in BLOCKED:
-        raise ValueError("请选择普通的本机业务库，禁止系统库和 GPTBot 数据库")
+        raise ValueError("请选择普通业务库，禁止系统库和 GPTBot 数据库")
     if not re.fullmatch(r"[A-Za-z0-9_.-]{1,32}", user):
         raise ValueError("请输入有效的数据库用户名")
 
@@ -28,6 +32,7 @@ def validate_target(name, user):
 class Grant(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     mode: Literal["none", "read", "confirm"] = "none"
+    host: str = "127.0.0.1"
     name: str = ""
     port: int = Field(default=3306, ge=1024, le=65535)
     user: str = ""
@@ -35,15 +40,18 @@ class Grant(BaseModel):
     @model_validator(mode="after")
     def check(self):
         if self.mode == "none":
+            self.host = "127.0.0.1"
             self.name = self.user = ""
             self.port = 3306
         else:
+            self.host = hostname(self.host)
             validate_target(self.name, self.user)
         return self
 
 
 class Login(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
+    host: str = "127.0.0.1"
     user: str
     name: str
     port: int = Field(default=3306, ge=1024, le=65535)
@@ -51,8 +59,36 @@ class Login(BaseModel):
 
     @model_validator(mode="after")
     def check(self):
+        self.host = hostname(self.host)
         validate_target(self.name, self.user)
         return self
+
+
+class RemoteConnection(aiomysql.Connection):
+    # aiomysql 0.3.2 otherwise falls back to plain auth if the greeting lacks CLIENT.SSL.
+    async def _request_authentication(self):
+        if not self._ssl_context or not self.server_capabilities & CLIENT.SSL:
+            raise ValueError("远程 MySQL 不支持 TLS，未发送登录信息")
+        await super()._request_authentication()
+
+
+def remote_tls():
+    context = ssl.create_default_context()
+    context.load_verify_locations(cafile=certifi.where())
+    return context
+
+
+async def connect(**options):
+    if options["host"] in {"127.0.0.1", "::1"}:
+        return await aiomysql.connect(**options)
+    context = await asyncio.to_thread(remote_tls)
+    conn = RemoteConnection(**options, ssl=context)
+    try:
+        await conn._connect()
+        return conn
+    except BaseException:
+        conn.close()
+        raise
 
 
 @dataclass
@@ -64,16 +100,19 @@ class Target:
     expires: int = 0
 
     def matches(self, g):
-        return (self.login.name, self.login.port, self.login.user) == (g.name, g.port, g.user)
+        c = self.login
+        return (c.host, c.name, c.port, c.user) == (g.host, g.name, g.port, g.user)
 
     def public(self):
         c = self.login
-        return dict(name=c.name, user=c.user, port=c.port, version=self.version, connected=True)
+        return dict(
+            host=c.host, name=c.name, user=c.user, port=c.port, version=self.version, connected=True
+        )
 
     @property
     def summary(self):
         c = self.login
-        return f"{c.user}@127.0.0.1:{c.port}/{c.name}"
+        return f"{c.user}@{c.host}:{c.port}/{c.name}"
 
     @asynccontextmanager
     async def cursor(self):
@@ -81,8 +120,8 @@ class Target:
         conn = None
         try:
             async with asyncio.timeout(20):
-                conn = await aiomysql.connect(
-                    host="127.0.0.1",
+                conn = await connect(
+                    host=cfg.host,
                     port=cfg.port,
                     db=cfg.name,
                     user=cfg.user,
@@ -114,7 +153,11 @@ class Target:
                     if await cur.fetchone():
                         raise ValueError("禁止将 GPTBot 数据库用于成员任务")
                     yield cur
+        except ssl.SSLError:
+            raise ValueError("MySQL TLS 验证失败，请核对证书和主机名") from None
         except (MySQLError, TimeoutError, OSError, RuntimeError) as exc:
+            if isinstance(exc.__cause__, ssl.SSLError):
+                raise ValueError("MySQL TLS 验证失败，请核对证书和主机名") from None
             # Driver exceptions may contain submitted SQL, login names, paths or data.
             code = (
                 exc.args[0]

@@ -8,12 +8,14 @@ import time
 from contextlib import suppress
 from uuid import uuid4
 
-from . import browser, catalog, changes, commands, delivery, reports, routing
+from . import browser, catalog, changes, commands, delivery, reports, routing, screen
 from .capabilities import LABELS as TOOL_LABELS
 from .capabilities import TOOLS, Tools, allowed, directions, file_index, log_step
 from .codex import MAX_NATIVE, Codex, CodexError
 from .db import encode, now
+from .programs import MAVEN_CALL_SECONDS
 from .supervision import Supervision
+from .unattended import MavenRun
 
 LOG = logging.getLogger(__name__)
 LIVE = {"queued", "running"}
@@ -25,6 +27,7 @@ LABELS = {
     "native": "原生蜂群",
     "supervise": "实时监督",
     "workflow": "任务编排",
+    "maven": "Maven 无人值守",
 }
 EXPERTS = {
     "design": ("方案专家", 0),
@@ -208,7 +211,12 @@ class Batch:
         self.dependencies = []
         self.owner_id = None
         self.session_id = None
+        self.window_share = None
+        self.screen_timer = None
+        self.build_deadline = 0
         self.assignment = None
+        self.maven_change = False
+        self.maven_run = MavenRun(self) if mode == "maven" else None
         self.supervision = Supervision(self) if mode in ("supervise", "workflow") else None
 
     def chain(self):
@@ -323,6 +331,8 @@ class Batch:
             self.root = self.row(COORD)
             self.root.update(detail=f"等待派生 {self.native_count} 位子代理", role="原生蜂群")
             rows.append(self.root)
+        elif self.maven_run:
+            rows.append(self.row(self.people[0] | {"role": "无人值守验收"}))
         elif self.supervision:
             if self.mode == "workflow":
                 rows.append(self.row(COORD | {"role": "分派任务"}, 8))
@@ -364,6 +374,7 @@ class Batch:
                 self.tools.complete(m)
             for s in m.get("steps", ()):
                 if s["status"] == "running":
+                    s.pop("awaiting_screen", None)
                     s.update(status="failed", detail="调用已中断")
             m.update(status=status, detail=detail[:300])
             await self.flush(m, True)
@@ -383,6 +394,18 @@ class Batch:
                 await self.client.stop(m["thread_id"], m["turn_id"])
 
     async def remove(self, member=None, message=None):
+        if self.maven_run and any(
+            m["status"] in LIVE and (member == m["member"] or message == m["id"]) for m in self.rows
+        ):
+            self.cancel()
+            return
+        if self.window_share and (
+            member == self.window_share.member
+            or any(
+                m["id"] == message and m["member"] == self.window_share.member for m in self.rows
+            )
+        ):
+            self.window_share.close()
         if self.supervision:
             await self.supervision.remove(member, message)
             return
@@ -404,10 +427,32 @@ class Batch:
             self.client.events.put_nowait(("wakeup", {}))
 
     def cancel(self):
+        if self.window_share:
+            self.window_share.close()
         if not self.stopping:
             self.stopping = True
             if self.entered and self.task and not self.task.done():
                 self.task.cancel()
+
+    def build_progress(self):
+        timer = self.screen_timer
+        if timer and not timer.expired() and not self.maven_run:
+            self.build_deadline = asyncio.get_running_loop().time() + MAVEN_CALL_SECONDS + 120
+            timer.reschedule(max(timer.when() or 0, self.build_deadline))
+
+    def screen_progress(self):
+        # Long screen work can keep progressing without a periodic re-grant.
+        # A stalled batch still uses the existing ten-minute watchdog.
+        if (
+            self.screen_timer
+            and not self.screen_timer.expired()
+            and self.window_share
+            and not self.window_share.seconds
+            and self.window_share.live()
+        ):
+            self.screen_timer.reschedule(
+                max(getattr(self, "build_deadline", 0), asyncio.get_running_loop().time() + 600)
+            )
 
     def attach(self, m, tid, model):
         if self.supervision:
@@ -562,7 +607,8 @@ class Batch:
                 and (
                     p.get("tool") == "swarm_run_check"
                     or p.get("tool") in browser.BROWSER
-                    or p.get("tool") in commands.TOOLS
+                    or p.get("tool") in commands.ALL_TOOLS
+                    or p.get("tool") in screen.TOOLS
                 )
             ):
                 # A slow test in a disposable copy must not stall other speakers.
@@ -687,6 +733,9 @@ class Batch:
             await self.event()
 
     async def execute(self):
+        if self.maven_run:
+            await self.maven_run.run()
+            return
         if self.supervision:
             await self.supervision.run()
             return
@@ -808,7 +857,9 @@ class Batch:
             if self.stopping:
                 return
             codex = Codex(self.native_count) if self.root else Codex()
-            async with gate, asyncio.timeout(600), codex as client:
+            timeout = 8 * 3600 if self.maven_run else 600
+            async with gate, asyncio.timeout(timeout) as timer, codex as client:
+                self.screen_timer = timer
                 self.client = client
                 try:
                     if self.mode == "auto":
@@ -820,6 +871,9 @@ class Batch:
                     ):
                         await self.execute()
                 finally:
+                    if self.window_share:
+                        self.window_share.close()
+                    self.screen_timer = None
                     if any(m["status"] == "running" for m in self.rows):
                         await asyncio.gather(
                             *(self.interrupt(m) for m in self.rows if m["status"] == "running"),
@@ -832,8 +886,12 @@ class Batch:
             while isinstance(exc, BaseExceptionGroup):
                 exc = exc.exceptions[0]
             status, reason = "failed", failure(exc)
+            if self.maven_run and isinstance(exc, TimeoutError):
+                reason = "Maven 无人值守任务超时，已停止，请检查最后的运行记录"
             LOG.warning("Batch %s: %s", self.batch, reason)
         finally:
+            if self.window_share:
+                self.window_share.close()
             for m in self.rows:
                 if m["status"] in LIVE:
                     await self.end(m, status, reason)

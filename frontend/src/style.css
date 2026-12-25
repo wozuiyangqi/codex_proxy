@@ -197,7 +197,7 @@ aside {
 .nav-title span {
   font-variant-numeric: tabular-nums;
 }
-nav {
+.nav > nav {
   flex: 1;
   overflow: auto;
   min-height: 90px;
@@ -1425,6 +1425,21 @@ dialog.wide {
   background: #e9f4ed;
   color: var(--green);
   border-radius: 9px;
+}
+.header-tool.sharing {
+  color: #aa285e;
+  background: #fcebf3;
+  border-radius: 9px;
+}
+.screen-issue {
+  display: block;
+  padding: 4px;
+  color: #aa285e;
+}
+@media (max-width: 1240px) {
+  .bar:has(.window-tool) .header-tool:not(.window-tool) span {
+    display: none;
+  }
 }
 @media (max-width: 1160px) {
   .bar .header-tool span {

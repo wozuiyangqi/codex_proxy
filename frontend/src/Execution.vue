@@ -52,10 +52,16 @@ const icons = {
 }
 const problem = computed(
   () =>
-    props.steps.filter((s) => !s.blocked && (s.status === 'failed' || s.status === 'skipped'))
-      .length,
+    props.steps.filter(
+      (s) =>
+        !s.recovered &&
+        !s.blocked &&
+        !s.screen_uncertain &&
+        (s.status === 'failed' || s.status === 'skipped'),
+    ).length,
 )
 const blocked = computed(() => props.steps.filter((s) => s.blocked).length)
+const uncertain = computed(() => props.steps.filter((s) => s.screen_uncertain).length)
 const current = computed(() => props.steps.find((s) => s.status === 'running'))
 const reviews = computed(() => props.steps.filter((s) => s.action))
 const changes = computed(() => props.steps.filter((s) => s.change))
@@ -93,19 +99,22 @@ async function decide(approve: boolean) {
     <button class="run-label" :aria-expanded="expanded" @click="expanded = !expanded">
       <Activity :size="14" />{{ current ? current.title : '执行过程 · ' + steps.length + ' 步' }}
       <span v-if="problem" class="issue">{{ problem }} 项未完成</span>
+      <span v-if="uncertain" class="issue">{{ uncertain }} 项系统未确认</span>
       <span v-if="blocked" class="issue">{{ blocked }} 项已拦截</span>
       <ChevronRight :size="13" :class="{ open: expanded }" />
     </button>
     <ol v-if="expanded">
-      <li v-for="(s, i) in steps" :key="i" :class="s.status">
+      <li v-for="(s, i) in steps" :key="i" :class="s.screen_uncertain ? 'uncertain' : s.status">
         <component :is="icons[s.status]" :size="14" />
         <div>
           <b>{{ s.title }}</b><small v-if="s.site">{{ s.site }}</small
           ><span>{{ s.detail || '处理中…' }}</span>
-          <button v-if="s.change" class="step-link" @click="seeChange(s.change)">
-            查看修改记录
-          </button>
-          <small v-if="s.receipt || s.revision"
+          <small v-if="s.recovered">此后已修复并验证通过</small>
+          <button v-if="s.change" class="step-link" @click="seeChange(s.change)">查看修改记录</button>
+          <small v-if="s.screen_uncertain" :title="s.receipt && 'Codex 回执 ' + s.receipt"
+            >请以实际画面为准，勿重复操作</small
+          >
+          <small v-else-if="s.receipt || s.revision"
             >{{ s.receipt ? 'Codex 回执 ' + s.receipt : '' }}
             {{ s.revision ? '版本 ' + s.revision.slice(0, 8) : '' }}</small
           >

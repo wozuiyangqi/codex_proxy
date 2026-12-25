@@ -7,6 +7,8 @@ from contextlib import suppress
 
 import h11
 
+from .programs import MAVEN_CALL_SECONDS
+
 
 class Bridge:
     def __init__(self, tools, call):
@@ -36,7 +38,7 @@ class Bridge:
         task = asyncio.current_task()
         self.tasks.add(task)
         try:
-            async with asyncio.timeout(225), self.limit:
+            async with asyncio.timeout(225) as timer, self.limit:
                 conn = h11.Connection(h11.SERVER)
                 request = None
                 body = bytearray()
@@ -70,6 +72,14 @@ class Bridge:
                             return await self.reply(writer, conn, 400)
                         if "id" not in query:
                             return await self.reply(writer, conn, 202)
+                        if query.get("method") == "tools/call" and (
+                            isinstance(query.get("params"), dict)
+                            and query["params"].get("name") == "swarm_maven"
+                            and any(tool["name"] == "swarm_maven" for tool in self.tools)
+                        ):
+                            timer.reschedule(
+                                asyncio.get_running_loop().time() + MAVEN_CALL_SECONDS + 10
+                            )
                         response = await self.dispatch(query)
                         return await self.reply(writer, conn, 200, response)
                     else:

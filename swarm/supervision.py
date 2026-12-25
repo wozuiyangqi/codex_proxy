@@ -12,7 +12,7 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from . import browser, changes, commands, patches, schema_sql, workspace
+from . import browser, changes, commands, devtools, maven, patches, schema_sql, screen, workspace
 from .capabilities import LABELS, WRITES, log_step
 from .codex import CodexError
 from .db import encode, now
@@ -22,8 +22,9 @@ MAX_CORRECTIONS = 2
 SEGMENT = 240
 REVIEW_TIMEOUT = 45
 GATED = WRITES | {
-    *commands.TOOLS,
+    *commands.ALL_TOOLS,
     *browser.INTERACT,
+    *screen.INTERACT,
     "swarm_propose_file",
     "swarm_propose_patch",
     "swarm_request_test",
@@ -94,6 +95,10 @@ def parse_vote(text):
 
 def auto_review(tool, args):
     """A second model checks potential writes. Human approvals remain independent."""
+    if tool == "swarm_ssh":
+        return False
+    if tool == "swarm_conda":
+        return args["action"] not in {"list", "version"}
     if tool == "swarm_database":
         return schema_sql.parse(args["sql"]).write
     if tool == "swarm_shell":
@@ -105,6 +110,18 @@ def auto_review(tool, args):
 def operation(tool, args):
     """This summary is public. Code evidence is separately authorized per reviewer."""
     label = LABELS[tool]
+    if tool == "swarm_maven":
+        if args["module"]:
+            maven.module_path(args["module"])
+        return label + " · 隔离执行 clean verify 并核对测试报告"
+    if tool == "swarm_ssh":
+        if args["command"] not in devtools.REMOTE:
+            raise ValueError("不是预设 SSH 命令")
+        return label + " · 预设只读命令 " + args["command"]
+    if tool == "swarm_conda":
+        if args["action"] not in {"list", *devtools.PYTHON}:
+            raise ValueError("未知 Conda 操作")
+        return label + " · " + args["action"]
     if tool in commands.TOOLS:
         if tool == "swarm_shell":
             cmd = commands.command(args["command"])
@@ -126,6 +143,8 @@ def operation(tool, args):
             + " · "
             + (operation_name + "，仍需用户批准" if statement.write else "只读元数据或记录数")
         )
+    if tool in screen.INTERACT:
+        return label + f" · 已共享的单个窗口 · 控件 {args['ref']}"
     if tool in browser.INTERACT:
         return label + (f" · 控件 {args['ref']}" if "ref" in args else "")
     if "runner" in args:
@@ -253,7 +272,11 @@ class Supervision:
             member = p["id"]
             if any(r.supervisor == member for r in self.rules):
                 self.leads[member] = p | {
+                    "_screen": "none",
                     "shell": "none",
+                    "maven": {},
+                    "conda": {},
+                    "ssh": {},
                     "database": {},
                     "browser": (browser.grant(p).model_dump() | {"mode": "read", "actions": []})
                     if browser.allowed(p)

@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, reactive, ref, watch } from 'vue'
-import { Check, ShieldCheck, Trash2, X, Globe2, Terminal, Database } from 'lucide-vue-next'
+import { Check, ShieldCheck, Trash2, X, Globe2, Terminal, Database, MonitorUp } from 'lucide-vue-next'
 import type {
   Account,
   Member,
@@ -11,8 +11,11 @@ import type {
   RestrictedMode,
 } from './types'
 import Avatar from './Avatar.vue'
+import MemberDevTools from './MemberDevTools.vue'
+import { developmentGrants, sameDatabase } from './development.js'
 
 const props = defineProps<{
+  room: number
   person: Member | null
   account: Account | null
   count: number
@@ -20,6 +23,7 @@ const props = defineProps<{
   workspace: string
   database: DatabaseState
   owner: boolean
+  canShare: boolean
 }>()
 const emit = defineEmits<{
   close: []
@@ -27,7 +31,17 @@ const emit = defineEmits<{
   save: [member: Member]
   remove: [member: Member]
 }>()
-const noDatabase = (): DatabaseGrant => ({ mode: 'none', name: '', port: 3306, user: '' })
+const noDatabase = (): DatabaseGrant => ({
+  mode: 'none',
+  host: '127.0.0.1',
+  name: '',
+  port: 3306,
+  user: '',
+})
+const development = reactive(developmentGrants(props.person))
+const developmentChanged = computed(
+  () => JSON.stringify(development) !== JSON.stringify(developmentGrants(props.person)),
+)
 const who = reactive<Member>(
   props.person
     ? {
@@ -35,6 +49,7 @@ const who = reactive<Member>(
         skills: [...props.person.skills],
         browser: JSON.parse(JSON.stringify(props.person.browser || {})),
         shell: props.person.shell || 'none',
+        screen: props.person.screen || 'none',
         database: props.person.database ? { ...props.person.database } : noDatabase(),
       }
     : {
@@ -50,6 +65,7 @@ const who = reactive<Member>(
         access: 'none',
         tests: false,
         shell: 'none',
+        screen: 'none',
         database: noDatabase(),
         browser: { mode: 'none', window: false, sites: [], actions: [] },
       },
@@ -57,7 +73,13 @@ const who = reactive<Member>(
 watch(
   () => who.access,
   (access) => {
-    if (access === 'none') who.shell = 'none'
+    if (access === 'none') {
+      who.shell = 'none'
+      development.maven.mode = 'none'
+      development.conda.mode = 'none'
+    }
+    if (!['auto', 'develop'].includes(access) && development.maven.mode === 'auto')
+      development.maven.mode = 'verify'
   },
 )
 const dbChoice = computed<RestrictedMode | 'keep'>({
@@ -65,15 +87,20 @@ const dbChoice = computed<RestrictedMode | 'keep'>({
     const g = who.database,
       link = props.database
     if (!g || g.mode === 'none') return 'none'
-    if (!link.connected || g.name !== link.name || g.port !== link.port || g.user !== link.user)
-      return 'keep'
+    if (!link.connected || !sameDatabase(g, link)) return 'keep'
     return g.mode
   },
   set(mode) {
     const target = props.database
     if (mode === 'none') who.database = noDatabase()
     else if (target.connected && mode !== 'keep')
-      who.database = { mode, name: target.name, port: target.port, user: target.user }
+      who.database = {
+        mode,
+        host: target.host,
+        name: target.name,
+        port: target.port,
+        user: target.user,
+      }
   },
 })
 if (!who.browser?.mode) who.browser = { mode: 'none', window: false, sites: [], actions: [] }
@@ -88,10 +115,7 @@ const browserIssue = computed(() => {
       const u = new URL(site)
       if (!/^https?:\/\/[^\\/?#\s]+\/?$/i.test(site) || u.username || u.password)
         return '只填写协议、完整域名和端口，不含路径、账号或参数'
-      if (
-        ['127.0.0.1', 'localhost'].includes(u.hostname) &&
-        (!props.owner || Number(u.port) < 1024)
-      )
+      if (['127.0.0.1', 'localhost'].includes(u.hostname) && (!props.owner || Number(u.port) < 1024))
         return '本机站点仅管理员可配置，请指定 1024 以上端口'
     } catch {
       return '请输入完整网址，如 https://example.com'
@@ -107,7 +131,7 @@ function saveMember() {
     actions: browser.mode === 'auto' ? browser.actions : [],
     window: browser.mode !== 'none' && browser.window,
   }
-  emit('save', { ...who, browser: grant })
+  emit('save', { ...who, ...development, browser: grant })
 }
 const agent = computed(() => props.catalog.agents.find((p) => p.name === who.agent))
 const missing = computed(() =>
@@ -254,6 +278,21 @@ function preset(i: number) {
         {{ owner ? '能力库中暂时没有可用的本地 Skill' : '管理员尚未共享 Skill' }}
       </p>
     </div>
+    <div class="permissions" v-if="owner && canShare">
+      <label>
+        <span><MonitorUp :size="15" />屏幕权限</span>
+        <select aria-label="屏幕权限" v-model="who.screen">
+          <option value="none">关闭</option>
+          <option value="read">仅识别共享窗口</option>
+          <option value="confirm">允许操作，每次都需确认</option>
+          <option value="auto">允许本轮自动操作，可随时停止</option>
+        </select>
+      </label>
+      <p>这里设置该成员的权限上限。每轮都由你在群顶部点「共享窗口」，选定一个窗口后才生效。</p>
+      <p v-if="who.screen === 'auto'" class="auto-note">
+        允许点击、滚动、填写普通文本。覆盖已有文字需确认，应用内操作不享受项目文件回滚保护。
+      </p>
+    </div>
     <div class="permissions" v-if="owner">
       <label
         >项目权限<select
@@ -283,6 +322,13 @@ function preset(i: number) {
         ><input type="checkbox" v-model="who.tests" />允许申请隔离测试，每次运行前确认</label
       >
     </div>
+    <MemberDevTools
+      v-if="owner"
+      :room="room"
+      :config="development"
+      :ready="!!workspace && who.access !== 'none'"
+      :writable="['auto', 'develop'].includes(who.access)"
+    />
     <div class="permissions browser-grant" v-if="owner">
       <label>
         <span><Terminal :size="15" />受限 Shell</span>
@@ -318,13 +364,15 @@ function preset(i: number) {
         </select>
       </label>
       <p v-if="database.connected">
-        当前授权目标为 {{ database.user }}@127.0.0.1:{{ database.port }}/{{ database.name }}
+        当前授权目标为 {{ database.user }}@{{ database.host || '127.0.0.1' }}:{{ database.port }}/{{
+          database.name
+        }}
       </p>
-      <p v-else>从群顶部的「数据库」连接本机 MySQL 后可授权。直接执行 SQL 可单独授权。</p>
+      <p v-else>从群顶部的「数据库」连接 MySQL 后可授权。直接执行 SQL 可单独授权。</p>
       <p v-if="dbChoice === 'keep'" class="auto-note">
-        原授权为 {{ who.database?.user }}@127.0.0.1:{{ who.database?.port }}/{{
-          who.database?.name
-        }}，{{
+        原授权为 {{ who.database?.user }}@{{ who.database?.host || '127.0.0.1' }}:{{
+          who.database?.port
+        }}/{{ who.database?.name }}，{{
           who.database?.mode === 'read' ? '只读' : '结构变更需审批'
         }}。请重新连接原目标，或手动选择新授权。
       </p>
@@ -394,10 +442,14 @@ function preset(i: number) {
       type="button"
       class="plain relation-link"
       :disabled="
-        JSON.stringify(who) !== JSON.stringify(person) || sites !== browser.sites.join('\n')
+        developmentChanged ||
+        JSON.stringify(who) !== JSON.stringify(person) ||
+        sites !== browser.sites.join('\n')
       "
       :title="
-        JSON.stringify(who) !== JSON.stringify(person) ? '请先保存成员修改' : '设置本成员监督谁'
+        developmentChanged || JSON.stringify(who) !== JSON.stringify(person)
+          ? '请先保存成员修改'
+          : '设置本成员监督谁'
       "
       @click="emit('supervise', who.id)"
     >

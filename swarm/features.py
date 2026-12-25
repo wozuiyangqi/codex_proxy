@@ -18,10 +18,12 @@ from . import (
     delivery,
     files,
     intent,
+    maven,
     mysql_work,
     office,
     patches,
     reports,
+    screen,
     workspace,
 )
 from .db import encode
@@ -62,6 +64,72 @@ def file_key(value):
 def routes(store, Current, Owner, jobs, mutate, send):
     router = APIRouter(prefix="/api")
     retrying = set()
+
+    def screen_hub(user):
+        catalog.admin(user)
+        if not store.screen or not store.screen.host.available:
+            raise HTTPException(409, screen.UNAVAILABLE)
+        return store.screen
+
+    def shared_window(rid, user, key):
+        try:
+            return screen_hub(user).require(rid, user, file_key(key))
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from exc
+
+    @router.get("/rooms/{rid}/screen")
+    async def screen_state(user: Owner, rid: int):
+        catalog.admin(user)
+        return store.screen.state(rid, user) if store.screen else {"available": False}
+
+    @router.post("/rooms/{rid}/screen")
+    async def choose_window(user: Owner, rid: int, data: screen.Selection):
+        hub = screen_hub(user)
+        if rid in jobs:
+            raise HTTPException(409, "本群正在执行任务，请结束后再选窗口")
+        person = next((p for p in await store.members(rid) if p["id"] == data.member), None)
+        if not person:
+            raise HTTPException(404, "请选择本群成员")
+        try:
+            state = await hub.choose(rid, user, person, data.mode, data.seconds)
+            if rid in jobs:
+                hub.revoke(room=rid, session=user.digest)
+                raise ValueError("已有任务开始，请在下轮重新共享窗口")
+            return state
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from exc
+        except (OSError, TimeoutError) as exc:
+            raise HTTPException(409, "未选定窗口或应用无响应，请重试") from exc
+
+    @router.delete("/rooms/{rid}/screen/{key}")
+    async def stop_window(user: Owner, rid: int, key: str):
+        shared_window(rid, user, key).close()
+        return {"available": True}
+
+    @router.get("/rooms/{rid}/screen/{key}/frame")
+    async def window_frame(user: Owner, rid: int, key: str):
+        try:
+            return Response(shared_window(rid, user, key).frame(), media_type="image/jpeg")
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from exc
+
+    @router.post("/rooms/{rid}/screen/{key}/decision/{token}")
+    async def decide_window(user: Owner, rid: int, key: str, token: str, data: CommandDecision):
+        try:
+            shared_window(rid, user, key).decide(file_key(token), data.approve)
+            return {"ok": True}
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from exc
+
+    @router.post("/rooms/{rid}/maven/check")
+    async def check_maven(user: Owner, rid: int, data: maven.Grant):
+        catalog.admin(user)
+        try:
+            return await asyncio.to_thread(maven.inspect_project, await store.workspace(rid), data)
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from exc
+        except OSError as exc:
+            raise HTTPException(409, "请核对本机的 Maven 安装路径及项目目录") from exc
 
     @router.get("/rooms/{rid}/database")
     async def database_state(user: Owner, rid: int):

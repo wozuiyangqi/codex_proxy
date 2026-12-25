@@ -17,6 +17,10 @@ def serve():
     parent = os.getppid()
 
     async def main():
+        if os.environ.pop("GPTBOT_WINDOW_CHANNEL", "") == "1":
+            from swarm import screen, screen_pipe
+
+            store.screen = screen.Hub(store, await screen_pipe.Host.inherited())
         with socket.socket() as sock:
             sock.bind(("127.0.0.1", 0))
             port = sock.getsockname()[1]
@@ -50,7 +54,12 @@ def serve():
                     server.should_exit = True
                     break
                 await asyncio.sleep(0.5)
-            await task
+            try:
+                await task
+            finally:
+                if store.screen:
+                    store.screen.revoke()
+                    await store.screen.host.close()
 
     asyncio.run(main())
 

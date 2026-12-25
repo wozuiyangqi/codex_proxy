@@ -11,6 +11,8 @@ RES="$APP/Contents/Resources"
 mkdir -p "$RES" "$APP/Contents/MacOS"
 npm --prefix frontend run build
 ./macos/package-service.sh "$RES/Service"
+"${PYTHON:-python}" macos/speech.py "$RES/Service/speech"
+cp docs/GPTBot-Meetings.pdf "$RES/"
 cp macos/Info.plist "$APP/Contents/Info.plist"
 if [[ ! -f "$CACHE/GPTBot.icns" || macos/icon.swift -nt "$CACHE/GPTBot.icns" || macos/GPTBot.png -nt "$CACHE/GPTBot.icns" ]]; then
   mkdir -p "$CACHE/GPTBot.iconset"
@@ -20,7 +22,8 @@ if [[ ! -f "$CACHE/GPTBot.icns" || macos/icon.swift -nt "$CACHE/GPTBot.icns" || 
 fi
 cp "$CACHE/GPTBot.icns" "$RES/"
 swiftc -target arm64-apple-macos14.0 -module-cache-path "$CACHE/clang" \
- -framework Cocoa -framework WebKit -O macos/main.swift -o "$APP/Contents/MacOS/GPTBot"
+ -framework Cocoa -framework WebKit -framework ScreenCaptureKit -framework ApplicationServices -framework Vision \
+ -O macos/ScreenWindow.swift macos/ScreenChannel.swift macos/ScreenPicker.swift macos/MeetingImport.swift macos/main.swift -o "$APP/Contents/MacOS/GPTBot"
 plutil -lint "$APP/Contents/Info.plist"
 codesign -f --sign - --timestamp=none "$APP"
 codesign --verify --deep --strict --verbose=2 "$APP"

@@ -144,6 +144,7 @@ export function orderedReplies(rows) {
       batch = m.batch
     }
     if (
+      (m.model === 'Maven' && m.role === '无人值守验收') ||
       (m.step && m.role === '原生蜂群' && !m.member) ||
       (!planned.has(m.batch) && [5, 6].includes(m.step) && m.status === 'done')
     )

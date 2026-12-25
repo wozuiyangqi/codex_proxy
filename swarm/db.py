@@ -19,6 +19,17 @@ ASSETS = Path(__file__).resolve().parents[1]
 ROOT = Path(os.environ.get("SWARM_DATA_DIR", ASSETS)).resolve()
 # Additional tables are additive. Both storage engines also accept the old snapshot.
 EXTENSIONS = (
+    """CREATE TABLE IF NOT EXISTS swarm_meetings (
+        id CHAR(32) PRIMARY KEY, room BIGINT NOT NULL,
+        title VARCHAR(120) NOT NULL, ext VARCHAR(8) NOT NULL,
+        created BIGINT NOT NULL, updated BIGINT NOT NULL, revision BIGINT NOT NULL,
+        hint INT NOT NULL, duration_ms BIGINT NOT NULL, size_bytes BIGINT NOT NULL,
+        status VARCHAR(20) NOT NULL, phase VARCHAR(32) NOT NULL, percent_done INT NOT NULL,
+        last_error TEXT NOT NULL, confirmed INT NOT NULL, payload MEDIUMTEXT NOT NULL)""",
+    """CREATE TABLE IF NOT EXISTS swarm_meeting_notes (
+        room BIGINT NOT NULL, meeting_id CHAR(32) NOT NULL, id CHAR(32) NOT NULL,
+        created BIGINT NOT NULL, revision BIGINT NOT NULL, status VARCHAR(20) NOT NULL,
+        summary TEXT NOT NULL, payload MEDIUMTEXT NOT NULL, PRIMARY KEY(room,meeting_id,id))""",
     """CREATE TABLE IF NOT EXISTS swarm_rounds (
         room BIGINT NOT NULL, batch CHAR(36) NOT NULL, revision BIGINT NOT NULL,
         snapshot MEDIUMTEXT NOT NULL, PRIMARY KEY(room,batch))""",
@@ -61,8 +72,12 @@ BINDING = {
     "access": "none",
     "tests": False,
     "browser": {"mode": "none", "sites": [], "actions": [], "window": False},
+    "screen": "none",
     "shell": "none",
-    "database": {"mode": "none", "name": "", "port": 3306, "user": ""},
+    "maven": {"mode": "none"},
+    "conda": {"mode": "none"},
+    "ssh": {"mode": "none"},
+    "database": {"mode": "none", "host": "127.0.0.1", "name": "", "port": 3306, "user": ""},
 }
 
 
@@ -122,6 +137,8 @@ class DuplicateKey(Exception):
 
 
 class Store:
+    screen = None
+
     pool = None
     owner = None
     file = None
@@ -166,6 +183,7 @@ class Store:
                     if statement.split()[5] not in existing:
                         await cur.execute(statement)
                 for table, column in (
+                    ("swarm_meetings", "room,created"),
                     ("swarm_uploads", "room,msg"),
                     ("swarm_uploads", "created"),
                     ("swarm_actions", "room,msg"),
@@ -393,7 +411,9 @@ class Store:
                 (room,),
             )
             for r in await cur.fetchall():
-                opts = json.loads(r["config"]) | {"access": "none", "tests": False, "shell": "none"}
+                opts = json.loads(r["config"]) | {
+                    k: BINDING[k] for k in ("access", "tests", "shell", "maven", "conda", "ssh")
+                }
                 await cur.execute(
                     "UPDATE swarm_bindings SET config=%s WHERE member_id=%s",
                     (encode(opts), r["id"]),
@@ -421,7 +441,8 @@ class Store:
             await asyncio.to_thread(discard, self.uploads, row["file_id"])
 
     async def history(self, room, before=2**63 - 1, limit=100, completed=False):
-        status = "AND status='done'" if completed else ""
+        # Meeting link cards belong to the timeline, never to the prompt history.
+        status = "AND status='done' AND substr(batch,1,4)<>'mtg-'" if completed else ""
         rows = await self.all(
             f"SELECT * FROM messages WHERE room=%s AND id<%s {status} ORDER BY id DESC LIMIT %s",
             (room, before, limit),
@@ -541,6 +562,8 @@ class Store:
                 # They must not outlive the operation in a trace or backup.
                 steps = []
                 for step in m["steps"]:
+                    if "awaiting_screen" in step:
+                        step = {k: v for k, v in step.items() if k != "awaiting_screen"}
                     if "browser_request" in step or "command_request" in step:
                         step = {
                             k: v

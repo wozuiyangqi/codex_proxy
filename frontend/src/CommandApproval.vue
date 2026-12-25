@@ -38,6 +38,9 @@ async function decide(approve: boolean) {
   }
 }
 function kind(s: Step) {
+  if (s.operation === 'ssh') return 'SSH 远程检查'
+  if (s.operation === 'maven') return 'Maven 编译与测试'
+  if (s.operation === 'conda') return 'Conda 环境'
   return s.operation === 'shell'
     ? '受限 Shell'
     : s.operation === 'ddl'
@@ -45,6 +48,7 @@ function kind(s: Step) {
       : '数据库只读'
 }
 function outcome(s: Step) {
+  if (s.recovered) return '本次失败，后续验证已通过'
   if (s.status === 'done') return s.approved ? '已批准并完成' : '已完成'
   if (s.dispatched) return '已提交，请核实结果'
   if (s.status === 'running') return s.approved ? '已批准，正在执行' : '正在处理'
@@ -55,7 +59,10 @@ function outcome(s: Step) {
   <section class="commands">
     <div v-if="request" class="approval" :key="request.command_request">
       <header>
-        <component :is="request.operation === 'shell' ? Terminal : Database" :size="15" />
+        <component
+          :is="request.operation === 'shell' || request.operation === 'ssh' ? Terminal : Database"
+          :size="15"
+        />
         <b>{{ kind(request) }} · 等待你审批</b>
         <span class="space"></span><time>{{ left ? left + ' 秒' : '已过期' }}</time>
       </header>
@@ -81,7 +88,8 @@ function outcome(s: Step) {
     </div>
     <details v-if="receipts.length" class="receipts">
       <summary>
-        命令与 SQL 记录 · {{ receipts.length }} 项
+        {{ receipts.every((s) => s.operation === 'maven') ? 'Maven 构建记录' : '命令与 SQL 记录' }} ·
+        {{ receipts.length }} 项
         <span
           v-if="receipts.some((s) => s.dispatched && s.status !== 'done' && s.status !== 'running')"
           class="caution"

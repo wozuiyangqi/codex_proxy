@@ -10,11 +10,12 @@ import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
-from . import mysql_work, workspace
+from . import devtools, maven, mysql_work, workspace
 from .db import OWNER, now
 from .files import relative
 
 TOOLS = {"swarm_shell", "swarm_database"}
+ALL_TOOLS = TOOLS | devtools.TOOLS | {"swarm_maven"}
 READ = {"read", "auto", "propose", "develop"}
 COMMANDS = (
     "仅支持 pwd、ls [目录]、cat 文件、head/tail -n 行数 文件、wc -l 文件、grep -n 关键词 文件。"
@@ -33,6 +34,12 @@ def grant(person):
 
 def allowed(person):
     names = []
+    if person.get("access") in READ and person.get("maven", {}).get("mode") in ("verify", "auto"):
+        names.append("swarm_maven")
+    if person.get("access") in READ and person.get("conda", {}).get("mode") in ("read", "run"):
+        names.append("swarm_conda")
+    if person.get("ssh", {}).get("mode") in ("read", "confirm"):
+        names.append("swarm_ssh")
     if person.get("access") in READ and person.get("shell") in ("confirm", "read"):
         names.append("swarm_shell")
     if grant(person).mode != "none":
@@ -43,6 +50,19 @@ def allowed(person):
 def instructions(person):
     parts = []
     tools = allowed(person)
+    if "swarm_maven" in tools:
+        parts.append(
+            "通过 swarm_maven 运行离线 mvn clean verify，module 传模块目录或空字符串验证全项目。禁止跳过测试、改变测试或构建配置。"
+        )
+    if "swarm_conda" in tools:
+        actions = "list、version" + (
+            "、pytest、unittest、compileall"
+            if person["conda"]["mode"] == "run" and not person.get("_maven_diagnostics")
+            else ""
+        )
+        parts.append(f"仅用 swarm_conda 对预设环境执行 {actions}。")
+    if "swarm_ssh" in tools:
+        parts.append("仅用 swarm_ssh 在用户绑定的主机执行预设只读命令，不传地址或登录信息。")
     if "swarm_shell" in tools:
         parts.append(
             "仅可通过 swarm_shell 使用受限命令，使用项目相对路径，不得调用解释器、管道或重定向。"
@@ -53,8 +73,8 @@ def instructions(person):
                 "可通过 mysql < 相对路径.sql 或 mysql -e '单条 SQL' 转交当前库的审批通道，不传连接参数。"
             )
     if "swarm_database" in tools:
-        parts.append("使用 swarm_database，仅限绑定的本机库，不指定库名。" + SQL)
-        if grant(person).mode == "confirm":
+        parts.append("使用 swarm_database，仅限绑定的业务库，不指定库名。" + SQL)
+        if grant(person).mode == "confirm" and not person.get("_maven_diagnostics"):
             parts.append(
                 DDL + "仅当本轮用户明确要求执行时才能申请变更。只要求设计或写文件时不执行 SQL。"
             )
@@ -184,6 +204,8 @@ class Controller:
     def revoke(self, *, database_only=False):
         if not database_only:
             self.revoked = True
+            if getattr(self.job, "mode", "") == "maven":
+                self.job.cancel()
         for token, (_, step, _) in list(self.pending.items()):
             if not database_only or step.get("operation") in ("ddl", "metadata"):
                 self.resolve(token, False)
@@ -242,7 +264,66 @@ class Controller:
 
     async def execute(self, m, person, tool, args, step, fut):
         async with self.locks.setdefault(m["id"], asyncio.Lock()):
+            if tool in devtools.TOOLS:
+                return await devtools.execute(self, m, person, tool, args, step, fut)
+            if tool == "swarm_maven":
+
+                async def check():
+                    await self.check_grant(m, person, "maven", fut)
+
+                await check()
+                module = args["module"] or None
+                if module:
+                    maven.module_path(module)
+                self.job.build_progress()
+                step.update(
+                    detail="正在隔离副本中执行 clean verify",
+                    operation="maven",
+                    preview="mvn " + " ".join(maven.arguments(module)),
+                )
+                await self.job.flush(m, True)
+                result = await maven.verify(
+                    self.job.project, maven.Grant.model_validate(person["maven"]), module, check
+                )
+                await check()
+                step.update(
+                    status="done" if result.ok else "failed",
+                    detail=result.detail[:350],
+                    duration=now() - step["time"],
+                )
+                return result.detail, None, result.ok
             return await self._execute(m, person, tool, args, step, fut)
+
+    async def current(self, m, fut=None):
+        job = self.job
+        if not self.live(m) or (fut is not None and fut.done()):
+            raise ValueError("操作已失效")
+        rows = await job.store.all(
+            "SELECT b.config FROM members m JOIN rooms r ON r.id=m.room "
+            "JOIN swarm_bindings b ON b.member_id=m.id "
+            "JOIN sessions s ON s.user_id=r.owner_id AND s.digest=%s AND s.expires>%s "
+            "WHERE m.room=%s AND m.id=%s AND r.owner_id=%s",
+            (job.session_id, now(), job.room, m["member"], OWNER),
+        )
+        if not rows:
+            raise ValueError("成员授权已撤销或登录已过期")
+        return json.loads(rows[0]["config"])
+
+    async def check_grant(self, m, person, name, fut=None):
+        current = await self.current(m, fut)
+        if (
+            "swarm_" + name not in allowed(current)
+            or current.get(name) != person.get(name)
+            or not self.live(m)
+            or (fut is not None and fut.done())
+        ):
+            raise ValueError("成员授权已撤销或已变化")
+        if name in {"maven", "conda"} and (
+            (name == "maven" and current.get("access") != person.get("access"))
+            or not self.job.project
+            or await self.job.store.workspace(self.job.room) != self.job.project
+        ):
+            raise ValueError("项目授权已变化")
 
     async def _execute(self, m, person, tool, args, step, fut):
         job = self.job
@@ -264,18 +345,7 @@ class Controller:
                 raise ValueError("本群未连接成员被授权的 MySQL 目标，请先连接或核对配置")
 
         async def check():
-            if not self.live(m) or fut.done():
-                raise ValueError("操作已失效")
-            rows = await store.all(
-                "SELECT b.config FROM members m JOIN rooms r ON r.id=m.room "
-                "JOIN swarm_bindings b ON b.member_id=m.id "
-                "JOIN sessions s ON s.user_id=r.owner_id AND s.digest=%s AND s.expires>%s "
-                "WHERE m.room=%s AND m.id=%s AND r.owner_id=%s",
-                (job.session_id, now(), job.room, m["member"], OWNER),
-            )
-            if not rows:
-                raise ValueError("成员授权已撤销")
-            current = json.loads(rows[0]["config"])
+            current = await self.current(m, fut)
             if shell and (
                 current.get("shell") != person["shell"]
                 or current.get("access") not in READ
@@ -297,7 +367,7 @@ class Controller:
             if shell and cmd.path:
                 raw = await asyncio.to_thread(workspace.read, job.project, cmd.path)
             statement = mysql_work.parse(raw)
-            if statement.write and g.mode != "confirm":
+            if statement.write and (g.mode != "confirm" or person.get("_maven_diagnostics")):
                 raise ValueError("成员只有数据库只读权限")
             if statement.write and statement.sql in self.attempted:
                 raise ValueError("本轮已尝试提交该变更，请先核对表结构，未重复提交")

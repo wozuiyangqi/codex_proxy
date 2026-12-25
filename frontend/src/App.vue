@@ -2,6 +2,7 @@
 import { computed, ref, onMounted, onBeforeUnmount, nextTick, watch } from 'vue'
 import {
   CircleUserRound,
+  Coffee,
   BookOpen,
   FolderOpen,
   Paperclip,
@@ -37,6 +38,8 @@ import {
   Workflow,
   CodeXml,
   Database,
+  MonitorUp,
+  AudioLines,
 } from 'lucide-vue-next'
 import type {
   Catalog,
@@ -53,9 +56,11 @@ import type {
   Supervision,
   Flow,
   DatabaseState,
+  WindowShare,
 } from './types'
 import { api } from './types'
 import { recipientIds, resolveAudience, stripMentions } from './audience.js'
+import { mavenIssue, sameDatabase } from './development.js'
 import {
   initialGraph,
   graphAudience,
@@ -76,9 +81,15 @@ import FileTray from './FileTray.vue'
 import Library from './Library.vue'
 import Project from './Project.vue'
 import DatabaseForm from './DatabaseForm.vue'
+import WindowForm from './WindowForm.vue'
+import WindowStatus from './WindowStatus.vue'
+import { screenIssue } from './screen.js'
 import Changes from './Changes.vue'
 import ReportCard from './ReportCard.vue'
 import { useUploads } from './uploads'
+import MeetingStudio from './MeetingStudio.vue'
+import { meetingHost } from './meetingTypes'
+import { recordingChoice } from './meetings.js'
 
 const props = defineProps<{ user: User }>()
 const emit = defineEmits<{ logout: [] }>()
@@ -114,6 +125,40 @@ const busy = ref(false),
   loading = ref(false)
 const workspace = ref('')
 const database = ref<DatabaseState>({ connected: false })
+const canShare = ref(false)
+const windowShare = ref<WindowShare | null>(null)
+const settingScreenFor = ref(0)
+function configureScreen(m: Member) {
+  edit(m)
+  settingScreenFor.value = m.id
+  nextTick(() => {
+    const item = dialog.value?.querySelector<HTMLSelectElement>('[aria-label="屏幕权限"]')
+    item?.focus({ preventScroll: true })
+    item?.scrollIntoView({ block: 'center' })
+  })
+}
+function showPicker() {
+  if (windowShare.value) {
+    document.querySelector<HTMLElement>('.window-status .stop')?.focus()
+    return
+  }
+  settingScreenFor.value = 0
+  show('screen')
+}
+function windowSelected(value: WindowShare, room: number) {
+  if (room !== rid.value) return
+  windowShare.value = value
+  if (!workflow.value && !supervised.value && !['review', 'debate'].includes(mode.value)) {
+    chosen.value = chosen.value.length ? [...new Set([...chosen.value, value.member])] : [value.member]
+    needsChoice.value = false
+  }
+  close()
+  nextTick(() => input.value?.focus())
+}
+function updateWindow(room: number, id: string, value: WindowShare | null) {
+  if (room !== rid.value || windowShare.value?.id !== id) return
+  windowShare.value = value
+}
 function databaseSaved(state: DatabaseState, room: number) {
   if (room !== rid.value) return
   database.value = state
@@ -173,6 +218,63 @@ const pane = ref<HTMLElement>(),
 const pinned = ref(true),
   hasOlder = ref(false)
 const quote = ref<Message | null>(null)
+const studio = ref<InstanceType<typeof MeetingStudio>>()
+const waitingRecording = ref('')
+let recordingRead = 0
+async function meetingOffer() {
+  const panel = studio.value
+  if (!rid.value || loading.value || modal.value || !panel) return
+  const seq = ++recordingRead
+  try {
+    const file = await meetingHost()?.postMessage({ action: 'pending', user: props.user.id })
+    if (file && seq === recordingRead && !modal.value && panel === studio.value) {
+      await panel.offer(file)
+    }
+  } catch (e) {
+    if (seq === recordingRead) error(e)
+  }
+}
+watch([loading, modal], () => {
+  if (!loading.value && !modal.value) void nextTick(meetingOffer)
+})
+function openMeetings() {
+  menu.value = ''
+  void studio.value?.open()
+  waitingRecording.value = ''
+}
+function routeRecording(files?: FileList | null) {
+  if (!files || !studio.value) return false
+  try {
+    const file = recordingChoice(files)
+    if (!file) return false
+    ++recordingRead
+    void studio.value.offer(file)
+  } catch (e) {
+    error(e)
+  }
+  return true
+}
+function dropIntoChat(e: DragEvent) {
+  drag.value = false
+  if (!routeRecording(e.dataTransfer?.files)) void drop(e)
+}
+function pasteIntoChat(e: ClipboardEvent) {
+  if (routeRecording(e.clipboardData?.files)) e.preventDefault()
+  else void paste(e)
+}
+async function openInRoom(id: number, key: string) {
+  await selectRoom(id)
+  await nextTick()
+  if (rid.value === id) void studio.value?.open(key)
+}
+function removeMeeting(key: string) {
+  messages.value = messages.value.filter((m) => m.report?.meeting?.id !== key)
+  if (waitingRecording.value === key) waitingRecording.value = ''
+}
+function useTask(text: string) {
+  draft.value += (draft.value ? '\n\n' : '') + text
+  void nextTick(() => input.value?.focus())
+}
 const name = computed(() => account.value?.models.find((m) => m.default)?.label || 'Codex')
 const modelName = (id: string) =>
   account.value?.models.find((m) => m.id === id)?.label || id || name.value
@@ -216,6 +318,7 @@ const modes = [
     note: '按任务匹配本群 1–4 人，点名时只发给指定成员',
   },
   { id: 'parallel', name: '并行回答', icon: Layers3, note: '选中的成员分别独立回答' },
+  { id: 'maven', name: 'Maven 无人值守', icon: Coffee, note: '逐模块编译、测试和修复，全部通过后复验' },
   {
     id: 'workflow',
     name: '任务编排',
@@ -233,6 +336,10 @@ const modes = [
   { id: 'native', name: '原生蜂群', icon: Network, note: '1–10 位原生子代理，可自动分配或点名' },
 ] as const
 const activeMode = computed(() => modes.find((m) => m.id === mode.value)!)
+const visibleModes = computed(() => modes.filter((m) => m.id !== 'maven' || props.user.owner))
+const unattended = computed(() => mode.value === 'maven')
+const mavenChange = ref(false)
+const mavenDiagnostics = ref(false)
 const supervised = computed(() => mode.value === 'supervise')
 const settings = ref<Supervision>({ rules: [], revision: 0, needs_review: false })
 const reviewMember = ref(0)
@@ -304,28 +411,62 @@ function applyFlow(value: Flow) {
   close()
 }
 const selected = computed(() => (audience.value.all ? [] : targets.value))
+const mavenProblem = computed(
+  () => audience.value.problem || mavenIssue(workspace.value, selected.value, windowShare.value),
+)
+const diagnostics = computed(() => {
+  if (!unattended.value || mavenProblem.value) return ''
+  const p = selected.value[0]
+  const names = []
+  if (p.conda && p.conda.mode !== 'none') names.push('Conda')
+  if (p.ssh?.mode === 'read') names.push('SSH')
+  if (
+    p.database &&
+    p.database.mode !== 'none' &&
+    database.value.connected &&
+    sameDatabase(p.database, database.value)
+  )
+    names.push('MySQL')
+  return names.join('、')
+})
+watch([diagnostics, () => selected.value[0]?.id], () => {
+  mavenDiagnostics.value = false
+})
 function isSelected(id: number) {
   if (supervised.value) return !!roleFor(id, rules.value)
   return chosen.value.includes(id) || selected.value.some((m) => m.id === id)
 }
 const native = computed(() => mode.value === 'native')
 const automatic = computed(() => mode.value === 'auto' && audience.value.all)
+const sharingIssue = computed(() =>
+  screenIssue(
+    windowShare.value,
+    recipientIds(mode.value, audience.value),
+    mode.value,
+    supervised.value ? rules.value : flow.value.rules,
+    flow.value.dependencies,
+  ),
+)
 const count = computed(() =>
   ['parallel', 'auto'].includes(mode.value) ? targets.value.length : targets.value.length * 2 + 1,
 )
 const valid = computed(() =>
-  workflow.value
-    ? !flowIssue.value
-    : native.value
-      ? !audience.value.problem && selected.value.length <= 10
-      : targets.value.length >= (['parallel', 'auto'].includes(mode.value) ? 1 : 2),
+  unattended.value
+    ? !mavenProblem.value
+    : workflow.value
+      ? !flowIssue.value
+      : native.value
+        ? !audience.value.problem && selected.value.length <= 10
+        : targets.value.length >= (['parallel', 'auto'].includes(mode.value) ? 1 : 2),
 )
 const canSend = computed(
   () =>
     !!(
-      (draft.value.trim() || staged.value.length) &&
+      (draft.value.trim() || staged.value.length || (unattended.value && !mavenChange.value)) &&
       !uploading.value &&
       valid.value &&
+      !sharingIssue.value &&
+      !windowShare.value?.started &&
       online.value &&
       !pending.value &&
       !loading.value &&
@@ -364,6 +505,14 @@ function toggleMember(id: number) {
     return
   }
   const wasSelected = isSelected(id)
+  if (unattended.value) {
+    draft.value = stripMentions(draft.value)
+    chosen.value = wasSelected ? [] : [id]
+    needsChoice.value = false
+    menu.value = ''
+    input.value?.focus()
+    return
+  }
   draft.value = stripMentions(draft.value, members.value.find((m) => m.id === id)?.name)
   needsChoice.value = false
   chosen.value = wasSelected ? chosen.value.filter((i) => i !== id) : [...chosen.value, id]
@@ -385,9 +534,7 @@ function chooseAll() {
   input.value?.focus()
 }
 function identify(m: Member) {
-  const live = messages.value.find(
-    (x) => x.member === m.id && ['running', 'queued'].includes(x.status),
-  )
+  const live = messages.value.find((x) => x.member === m.id && ['running', 'queued'].includes(x.status))
   if (live?.step === 7) return '正在核对'
   if (live?.step === 4) return '正在定方向'
   if (live?.steps?.some((s) => s.command_request)) return '等待你审批'
@@ -430,7 +577,7 @@ async function selectRoom(id: number, reset = true) {
       drafts.set(rid.value, {
         text: draft.value,
         selection: chosen.value,
-        mode: mode.value,
+        mode: unattended.value ? 'auto' : mode.value,
         quote: quote.value,
         needsChoice: needsChoice.value,
       })
@@ -438,7 +585,9 @@ async function selectRoom(id: number, reset = true) {
     draft.value = saved?.text || ''
     chosen.value = saved?.selection || []
     const lastMode = localStorage.getItem(pref + 'mode.' + id)
-    mode.value = saved?.mode || modes.find((m) => m.id === lastMode)?.id || 'auto'
+    mode.value =
+      saved?.mode || visibleModes.value.find((m) => m.id === lastMode && m.id !== 'maven')?.id || 'auto'
+    mavenChange.value = false
     quote.value = saved?.quote || null
     needsChoice.value = saved?.needsChoice || false
     members.value = []
@@ -446,12 +595,15 @@ async function selectRoom(id: number, reset = true) {
     messages.value = []
     workspace.value = ''
     database.value = { connected: false }
+    windowShare.value = null
+    canShare.value = false
     busy.value = false
     menu.value = ''
     pinned.value = true
     if (innerWidth < 860) left.value = false
   }
   rid.value = id
+  if(reset)waitingRecording.value=''
   localStorage.setItem(pref + 'room', String(id))
   try {
     const data = await api(base.value)
@@ -461,6 +613,10 @@ async function selectRoom(id: number, reset = true) {
     messages.value = data.messages
     workspace.value = data.workspace || ''
     database.value = data.database || { connected: false }
+    canShare.value = !!data.screen?.available && props.user.owner
+    windowShare.value = data.screen?.id ? data.screen : null
+    if (windowShare.value && !windowShare.value.started && automatic.value)
+      chosen.value = [windowShare.value.member]
     busy.value = data.busy
     hasOlder.value = messages.value.length >= 100
     for (const e of backlog) receive(e)
@@ -494,6 +650,11 @@ function receive(ev: any) {
     if (ix < 0) messages.value.push(m)
     else messages.value[ix] = m
     if (pinned.value) bottom()
+  } else if (ev.type === 'meeting') {
+    if (ev.status === 'deleted') removeMeeting(ev.id)
+    const visible = studio.value?.notify(ev.id, ev.status)
+    if (!visible && ['ready', 'failed'].includes(ev.status)) waitingRecording.value = ev.id
+    if (['notes', 'deleted'].includes(ev.status)) void listRooms().catch(error)
   } else if (ev.type === 'members') replaceMembers(ev.data)
   else if (ev.type === 'supervision' && ev.data.revision >= settings.value.revision)
     settings.value = ev.data
@@ -556,12 +717,15 @@ function show(kind: string) {
   }
   nextTick(() => {
     if (!dialog.value?.open) dialog.value?.showModal()
-    dialog.value?.querySelector<HTMLInputElement>('input:not([type=checkbox])')?.focus()
+    if (kind === 'screen')
+      dialog.value?.querySelector<HTMLSelectElement>('.window-setup select')?.focus()
+    else dialog.value?.querySelector<HTMLInputElement>('input:not([type=checkbox])')?.focus()
   })
 }
 function close() {
   dialog.value?.close()
   modal.value = ''
+  settingScreenFor.value = 0
   notice.value = ''
 }
 function edit(m: Member | null) {
@@ -585,12 +749,18 @@ async function saveRoom() {
 }
 async function savePerson(m: Member, remove = false) {
   try {
+    const backToSharing = settingScreenFor.value && !remove && m.id === settingScreenFor.value
     const { id, room: _room, ...body } = m
     await api(
       base.value + '/members' + (id ? '/' + id : ''),
       remove ? 'DELETE' : id ? 'PUT' : 'POST',
       remove ? undefined : body,
     )
+    if (backToSharing) {
+      await selectRoom(rid.value, false)
+      show('screen')
+      return
+    }
     close()
     if (!online.value) await selectRoom(rid.value, false)
   } catch (e) {
@@ -614,7 +784,10 @@ function atInput() {
 }
 function changeMode(id: Mode) {
   mode.value = id
-  if (rid.value) localStorage.setItem(pref + 'mode.' + rid.value, id)
+  if (id === 'maven') {
+    mavenChange.value = false
+    if (chosen.value.length > 1) chosen.value = []
+  } else if (rid.value) localStorage.setItem(pref + 'mode.' + rid.value, id)
   menu.value = ''
   input.value?.focus()
   if (id === 'workflow' && targets.value.length > 1 && targets.value.length <= 10) show('workflow')
@@ -656,6 +829,13 @@ async function submit() {
     const args = {
       text,
       mode: mode.value,
+      ...(unattended.value
+        ? {
+            maven_change: mavenChange.value,
+            maven_diagnostics: !!diagnostics.value && mavenDiagnostics.value,
+          }
+        : {}),
+      ...(windowShare.value ? { screen_id: windowShare.value.id } : {}),
       ...(workflow.value
         ? {
             dependencies: flow.value.dependencies,
@@ -682,6 +862,11 @@ async function submit() {
     if (id === rid.value) {
       draft.value = ''
       if (args.mode === 'auto') chosen.value = []
+      if (args.mode === 'maven' && unattended.value) {
+        mode.value = 'auto'
+        mavenChange.value = false
+        chosen.value = []
+      }
       quote.value = null
       bottom()
     } else drafts.delete(id)
@@ -800,6 +985,10 @@ const stateNames: Record<Message['status'], string> = {
   interrupted: '已中断',
 }
 function jumpToReply(id: number) {
+  if (windowShare.value?.pending?.message === id) {
+    document.querySelector<HTMLElement>('.window-status .approval .btn')?.focus()
+    return
+  }
   const reply = document.getElementById('reply-' + id)
   if (!reply) return
   pinned.value = false
@@ -834,6 +1023,7 @@ async function saveLimit() {
   }
 }
 onMounted(() => {
+  window.addEventListener('swarm-audio', meetingOffer, { signal: lifetime.signal })
   api('/preferences')
     .then((saved) => {
       if (saved) limits.value = saved
@@ -864,6 +1054,8 @@ onMounted(() => {
   )
 })
 onBeforeUnmount(() => {
+  ++recordingRead
+  void meetingHost()?.postMessage({ action: 'logout', user: props.user.id }).catch(() => {})
   lifetime.abort()
   window.clearTimeout(timer)
   window.clearTimeout(reconnect)
@@ -933,9 +1125,9 @@ onBeforeUnmount(() => {
           if (!(ev.currentTarget as HTMLElement).contains(ev.relatedTarget as Node)) drag = false
         }
       "
-      @drop.prevent="drop"
+      @drop.prevent="dropIntoChat"
     >
-      <div class="dropzone" v-if="drag"><FolderUp :size="32" />松开以添加图片、附件或文件夹</div>
+      <div class="dropzone" v-if="drag"><FolderUp :size="32" />松开以添加录音、图片、附件或文件夹</div>
       <header class="bar">
         <button v-if="!left" class="icon" aria-label="打开群聊列表" @click="toggleSide('left')">
           <PanelLeft />
@@ -946,6 +1138,17 @@ onBeforeUnmount(() => {
         </button>
         <span v-if="busy" class="running"><i class="pulse"></i>回复中</span>
         <div class="space"></div>
+        <button
+          v-if="canShare"
+          :disabled="!current || loading || pending || (busy && !windowShare)"
+          class="plain header-tool window-tool"
+          :class="{ sharing: !!windowShare }"
+          @click="showPicker"
+          aria-label="共享一个 Mac 窗口"
+          title="让指定成员识别或操作一个 Mac 窗口"
+        >
+          <MonitorUp :size="17" /><span>{{ windowShare ? '共享中' : '共享窗口' }}</span>
+        </button>
         <button
           v-if="user.owner"
           :disabled="!current"
@@ -968,8 +1171,15 @@ onBeforeUnmount(() => {
           aria-label="本群数据库"
           :title="
             database.connected
-              ? '已连接 ' + database.user + '@127.0.0.1:' + database.port + '/' + database.name
-              : '连接本机 MySQL'
+              ? '已连接 ' +
+                database.user +
+                '@' +
+                (database.host || '127.0.0.1') +
+                ':' +
+                database.port +
+                '/' +
+                database.name
+              : '连接 MySQL'
           "
         >
           <Database :size="17" /><span>{{ database.connected ? database.name : '数据库' }}</span>
@@ -996,6 +1206,15 @@ onBeforeUnmount(() => {
         <CircleAlert :size="15" />{{ !online ? '正在重新连接本机服务…' : accountError }}
         <button v-if="online" class="plain" @click="refreshAccount">重试</button>
       </div>
+      <WindowStatus
+        v-if="windowShare"
+        :key="windowShare.id"
+        :share="windowShare"
+        :room="rid"
+        :name="members.find((m) => m.id === windowShare?.member)?.name || '成员'"
+        @update="updateWindow"
+        @error="error"
+      />
       <CallChain
         v-if="liveChain?.origin?.report?.chain"
         :key="liveChain.origin.batch"
@@ -1047,6 +1266,9 @@ onBeforeUnmount(() => {
               selected.length ? '点名成员' : '临时专家'
             }}，并汇总回复。
           </p>
+          <p v-else-if="unattended">
+            选择一位获授权的开发成员。每个模块通过编译和测试后才会继续，最后复验全项目。
+          </p>
           <p v-else-if="workflow">设置监督和交接顺序。发出任务后，顶部将实时显示每一步的进度。</p>
           <p v-else-if="supervised">按关系分配监督人。发现偏离时，可只打断对应的执行人。</p>
           <p v-else-if="mode === 'auto' && members.length">
@@ -1092,8 +1314,20 @@ onBeforeUnmount(() => {
               <span>{{ expandedChecks.has(m.batch) ? '收起记录' : '展开记录' }}</span>
               <ChevronDown :size="14" />
             </button>
+            <button
+              v-if="m.report?.meeting"
+              class="meeting-link"
+              @click="studio?.open(m.report.meeting.id, m.report.meeting.note)"
+            >
+              <i><AudioLines :size="21" /></i>
+              <span>
+                <b>{{ m.report.meeting.title }} · {{ m.report.meeting.label }}</b>
+                <small>{{ m.report.meeting.writers.join('、') }} 整理 · {{ m.report.meeting.count }} 位讲话人</small>
+              </span>
+              查看结果 <ChevronRight :size="15" />
+            </button>
             <Reply
-              v-if="showReply(m)"
+              v-else-if="showReply(m)"
               :message="m"
               :compact="compact(m)"
               :many="(presentations.get(m.batch)?.count || 0) >= 5"
@@ -1110,7 +1344,7 @@ onBeforeUnmount(() => {
               @jump="jumpToReply"
             />
             <ReportCard
-              v-if="visible[i + 1]?.batch !== m.batch && presentations.get(m.batch)?.origin?.report"
+              v-if="!m.report?.meeting && visible[i + 1]?.batch !== m.batch && presentations.get(m.batch)?.origin?.report"
               :origin="presentations.get(m.batch)!.origin!"
               @error="error"
               @answer="answer($event, m.batch)"
@@ -1148,6 +1382,13 @@ onBeforeUnmount(() => {
             }}</small>
           </div>
           <div v-else class="recipients">
+            <label v-if="unattended" class="to-tag native-count">
+              <select v-model="mavenChange" aria-label="Maven 执行方式">
+                <option :value="false">验证并修复</option>
+                <option :value="true">先按要求改代码，再验收</option>
+              </select>
+              <ChevronDown :size="13" />
+            </label>
             <button
               v-if="workflow"
               type="button"
@@ -1178,26 +1419,53 @@ onBeforeUnmount(() => {
               v-if="!selected.length && (!native || members.length)"
             >
               {{
-                audience.problem
-                  ? '选择成员'
-                  : native
-                    ? '点名成员'
-                    : automatic
-                      ? '自动选人'
-                      : '@全员'
+                unattended
+                  ? '选择执行成员'
+                  : audience.problem
+                    ? '选择成员'
+                    : native
+                      ? '点名成员'
+                      : automatic
+                        ? '自动选人'
+                        : '@全员'
               }}<ChevronDown :size="13" />
             </button>
             <button class="to-tag" @click="toggleMember(p.id)" v-for="p in selected" :key="p.id">
               @{{ p.name }}<X :size="13" />
             </button>
             <button
-              v-if="selected.length"
+              v-if="selected.length && !unattended"
               class="plain"
               @click.stop="menu = menu === 'mention' ? '' : 'mention'"
             >
               <Plus :size="15" />
             </button>
-            <small v-if="!valid">{{
+            <template v-if="unattended">
+              <small v-if="mavenProblem">{{ mavenProblem }}</small>
+              <small v-else class="route-note"
+                >逐模块执行 · 每个模块最多修复 {{ selected[0]?.maven?.retries || 3 }} 次 ·
+                禁止跳过测试</small
+              >
+              <button v-if="!workspace" type="button" class="open-review" @click="show('workspace')">
+                绑定项目
+              </button>
+              <button
+                v-else-if="selected.length === 1"
+                type="button"
+                class="open-review"
+                @click="edit(selected[0])"
+              >
+                配置成员
+              </button>
+              <label
+                v-if="diagnostics"
+                class="to-tag"
+                title="只允许检查已授权的环境版本、包、表结构、行数和主机状态，结果会发给 Codex"
+              >
+                <input type="checkbox" v-model="mavenDiagnostics" />本轮只读诊断 · {{ diagnostics }}
+              </label>
+            </template>
+            <small v-else-if="!valid">{{
               (workflow && flowIssue) ||
               audience.problem ||
               (native
@@ -1218,6 +1486,7 @@ onBeforeUnmount(() => {
             @remove="remove"
             @error="error"
           />
+          <small v-if="sharingIssue" class="screen-issue">{{ sharingIssue }}</small>
           <div class="uploading" v-if="uploading">{{ uploading }}</div>
           <input
             type="file"
@@ -1238,7 +1507,7 @@ onBeforeUnmount(() => {
             @change="pick"
           />
           <textarea
-            @paste="paste"
+            @paste="pasteIntoChat"
             aria-label="消息"
             ref="input"
             v-model="draft"
@@ -1246,15 +1515,19 @@ onBeforeUnmount(() => {
             maxlength="12000"
             :readonly="pending"
             :placeholder="
-              supervised
-                ? '说明目标、不能做的事和验收要求…'
-                : workflow
-                  ? '说明任务目标。可在「设置编排」中安排谁监督、谁交接…'
-                  : native
-                    ? '输入议题，让总指挥分配任务…'
-                    : automatic
-                      ? '描述任务，例如“帮我设计订单数据库”…'
-                      : '输入消息，按 @ 选择成员…'
+              unattended
+                ? mavenChange
+                  ? '输入逐模块修改要求，例如重构 Service 层，保持接口、入参和返回值不变…'
+                  : '留空即可验证并修复编译或测试失败。需要重构请切换到「先按要求改代码，再验收」。'
+                : supervised
+                  ? '说明目标、不能做的事和验收要求…'
+                  : workflow
+                    ? '说明任务目标。可在「设置编排」中安排谁监督、谁交接…'
+                    : native
+                      ? '输入议题，让总指挥分配任务…'
+                      : automatic
+                        ? '描述任务，例如“帮我设计订单数据库”…'
+                        : '输入消息，按 @ 选择成员…'
             "
             @input="atInput"
             @keydown.enter.exact="
@@ -1293,6 +1566,16 @@ onBeforeUnmount(() => {
               <Paperclip />
             </button>
             <button
+              class="meeting-entry"
+              :class="{ fresh: waitingRecording }"
+              aria-label="会议助手"
+              title="会议助手 · 导入录音、标注讲话人、整理纪要"
+              @click.stop="openMeetings"
+              :disabled="!rid || loading || pending"
+            >
+              <AudioLines :size="17" /><span>会议</span>
+            </button>
+            <button
               class="plain delivery"
               aria-label="回复方式"
               :title="delivery.label + ' · ' + delivery.hint"
@@ -1302,7 +1585,7 @@ onBeforeUnmount(() => {
               ><ChevronDown :size="13" />
             </button>
             <div class="space"></div>
-            <small class="cost" v-if="!busy && !supervised && !workflow">{{
+            <small class="cost" v-if="!busy && !supervised && !workflow && !unattended">{{
               native
                 ? (selected.length || nativeCount) + ' 位子代理'
                 : automatic && valid
@@ -1334,6 +1617,7 @@ onBeforeUnmount(() => {
             </button>
           </div>
           <div v-if="menu === 'files'" class="popover filemenu">
+            <button @click="openMeetings"><AudioLines :size="17" />会议录音</button>
             <button @click="photos?.click()"><ImageIcon :size="17" />图片</button>
             <button @click="documents?.click()"><Files :size="17" />附件</button>
             <button @click="folders?.click()"><FolderUp :size="17" />文件夹</button>
@@ -1358,7 +1642,7 @@ onBeforeUnmount(() => {
           </div>
           <div v-if="menu === 'mode'" class="popover">
             <button
-              v-for="m in modes"
+              v-for="m in visibleModes"
               :key="m.id"
               @click="changeMode(m.id)"
               :class="{ selected: m.id === mode }"
@@ -1370,7 +1654,7 @@ onBeforeUnmount(() => {
             </button>
           </div>
           <div v-if="menu === 'mention'" class="popover mentions" @click.stop>
-            <button @click="chooseAll">
+            <button v-if="!unattended" @click="chooseAll">
               <UsersRound :size="18" />{{
                 native
                   ? '自动分配 ' + nativeCount + ' 位临时专家'
@@ -1428,6 +1712,15 @@ onBeforeUnmount(() => {
               <small v-if="p.shell && p.shell !== 'none'" class="cap-list"
                 >受限 Shell · {{ p.shell === 'read' ? '只读' : '逐次审批' }}</small
               >
+              <small v-if="p.maven && p.maven.mode !== 'none'" class="cap-list">
+                Maven · {{ p.maven.mode === 'auto' ? '无人值守' : '编译测试' }}
+              </small>
+              <small v-if="p.conda && p.conda.mode !== 'none'" class="cap-list"
+                >Conda · {{ p.conda.environment }}</small
+              >
+              <small v-if="p.ssh && p.ssh.mode !== 'none'" class="cap-list"
+                >SSH · {{ p.ssh.mode === 'read' ? '只读' : '逐次审批' }}</small
+              >
               <small
                 v-if="p.database && p.database.mode !== 'none'"
                 class="cap-list"
@@ -1441,6 +1734,9 @@ onBeforeUnmount(() => {
               >
                 浏览器 ·
                 {{ { read: '只读', confirm: '逐次确认', auto: '按授权自动' }[p.browser.mode] }}
+              </small>
+              <small class="cap-list" v-if="canShare && p.screen && p.screen !== 'none'">
+                窗口 · {{ { read: '仅识别', confirm: '逐次确认', auto: '可自动操作' }[p.screen] }}
               </small>
               <small
                 v-if="p.agent || p.skills?.length"
@@ -1482,11 +1778,25 @@ onBeforeUnmount(() => {
         <span>自选 1–10 位临时专家，也可以直接点名群成员。</span>
       </button>
     </aside>
+    <MeetingStudio
+      v-if="rid"
+      ref="studio"
+      :key="'meeting-' + rid"
+      :user="user.id"
+      :room="rid"
+      :rooms="rooms"
+      :members="members"
+      :draft-length="draft.length"
+      :pending="pending"
+      @task="useTask"
+      @move="openInRoom"
+      @removed="removeMeeting"
+    />
     <div v-if="notice && !modal" class="toast" role="alert">{{ notice }}</div>
     <dialog
       ref="dialog"
       :class="{
-        wide: ['library', 'person', 'workflow', 'database'].includes(modal),
+        wide: ['library', 'person', 'workflow', 'database', 'screen'].includes(modal),
         graph: modal === 'supervision',
       }"
       @cancel="close"
@@ -1517,6 +1827,7 @@ onBeforeUnmount(() => {
         />
         <MemberForm
           v-else-if="modal === 'person'"
+          :room="rid"
           @supervise="openSupervision"
           :person="editing"
           :account="account"
@@ -1525,9 +1836,20 @@ onBeforeUnmount(() => {
           :workspace="workspace"
           :database="database"
           :owner="user.owner"
+          :can-share="canShare"
           @close="close"
           @save="savePerson"
           @remove="(m) => savePerson(m, true)"
+        />
+        <WindowForm
+          v-else-if="modal === 'screen' && canShare"
+          :room="rid"
+          :members="members"
+          :preferred="settingScreenFor || (selected.length === 1 ? selected[0].id : 0)"
+          :busy="busy || pending"
+          @close="close"
+          @edit="configureScreen"
+          @start="windowSelected"
         />
         <DatabaseForm
           v-else-if="modal === 'database' && user.owner"

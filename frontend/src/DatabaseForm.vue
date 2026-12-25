@@ -2,6 +2,7 @@
 import { ref } from 'vue'
 import { Database, X, ShieldCheck, ChevronRight, Unplug, LoaderCircle } from 'lucide-vue-next'
 import { api, type Member, type DatabaseState } from './types'
+import { sameDatabase } from './development.js'
 
 const props = defineProps<{
   room: number
@@ -15,6 +16,7 @@ const emit = defineEmits<{
   edit: [member: Member]
 }>()
 const changing = ref(!props.state.connected)
+const host = ref((props.state.connected && props.state.host) || '127.0.0.1')
 const name = ref(props.state.connected ? props.state.name : '')
 const user = ref(props.state.connected ? props.state.user : '')
 const port = ref(props.state.connected ? props.state.port : 3306)
@@ -25,8 +27,7 @@ function permission(m: Member) {
   const g = m.database
   if (!g || g.mode === 'none') return '未授权'
   const link = props.state
-  if (!link.connected || g.name !== link.name || g.user !== link.user || g.port !== link.port)
-    return '其他目标 · 暂停'
+  if (!link.connected || !sameDatabase(g, link)) return '其他目标 · 暂停'
   return g.mode === 'confirm' ? '变更需审批' : '只读'
 }
 function changeTarget() {
@@ -45,6 +46,7 @@ async function save(connect: boolean) {
       connect
         ? {
             name: name.value,
+            host: host.value,
             port: port.value,
             user: user.value,
             password: password.value,
@@ -69,16 +71,21 @@ async function save(connect: boolean) {
   <div class="connection" v-if="state.connected">
     <Database :size="18" />
     <div>
-      <b>{{ state.user }}@127.0.0.1:{{ state.port }}/{{ state.name }}</b>
+      <b>{{ state.user }}@{{ state.host || '127.0.0.1' }}:{{ state.port }}/{{ state.name }}</b>
       <small>已连接 · MySQL {{ state.version }}</small>
     </div>
   </div>
   <form v-if="changing" @submit.prevent="save(true)" autocomplete="off">
-    <p>只连接本机 MySQL 的一个业务库。请用权限受限的专用账号，优先在测试库操作。</p>
+    <p>每次连接一个 MySQL 业务库。远程连接要求 TLS 和可信证书，请优先使用测试库的专用账号。</p>
     <div class="pair">
-      <label>本机地址<input value="127.0.0.1" disabled /></label>
       <label
-        >端口<input type="number" v-model.number="port" min="1024" max="65535" required
+        >MySQL 主机<input
+          v-model.trim="host"
+          required
+          maxlength="253"
+          placeholder="主机名或 IP 地址"
+          spellcheck="false"
+          autocapitalize="off"
       /></label>
     </div>
     <label

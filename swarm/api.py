@@ -17,13 +17,26 @@ from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from . import catalog, features, files, mysql_work, reports, routing
+from . import (
+    catalog,
+    devtools,
+    features,
+    files,
+    meeting_notes,
+    meetings,
+    mysql_work,
+    reports,
+    routing,
+    screen,
+)
 from .auth import Accounts, Session
 from .browser import Grant, local_site
 from .codex import MAX_NATIVE, Codex
 from .db import ASSETS, BINDING, DuplicateKey, Store, UploadConflict, encode, now
 from .engine import Batch, failure, history_text
+from .maven import Grant as MavenGrant
 from .scenarios import SCENARIOS
+from .screen import Mode as ScreenMode
 from .supervision import MAX_MEMBERS, Dependency, Rule, validate_dependencies, validate_rules
 
 logger = logging.getLogger(__name__)
@@ -50,9 +63,12 @@ def send(uid, room, event):
 @asynccontextmanager
 async def lifespan(app):
     await store.open()
+    store.meetings = meetings.Library(store, send)
     try:
+        await store.meetings.open()
         yield
     finally:
+        await store.meetings.close()
         tasks = list(jobs.values())
         for job in tasks:
             job.cancel()
@@ -68,7 +84,7 @@ app.include_router(accounts.router)
 async def validation_error(request: Request, exc: RequestValidationError):
     if request.url.path.endswith("/database"):
         return JSONResponse(
-            {"detail": "请核对本机 MySQL 库名、账号、端口和密码，不支持系统库或应用库"},
+            {"detail": "请核对 MySQL 主机、库名、账号、端口和密码，不支持系统库或应用库"},
             status_code=422,
         )
     if request.url.path.startswith("/api/auth/"):
@@ -103,7 +119,8 @@ async def restrict(request: Request, call_next):
     response.headers["Content-Security-Policy"] = (
         "default-src 'self'; connect-src 'self' ws://127.0.0.1:* ws://localhost:*; "
         "script-src 'self'; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; "
-        "object-src 'none'; base-uri 'none'; form-action 'self'; img-src 'self' data: blob:"
+        "object-src 'none'; base-uri 'none'; form-action 'self'; img-src 'self' data: blob:; "
+        "media-src 'self' blob:"
     )
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["Referrer-Policy"] = "no-referrer"
@@ -138,13 +155,23 @@ class Person(Input):
     access: Literal["none", "read", "propose", "auto", "develop"] = "none"
     tests: bool = False
     browser: Grant = Field(default_factory=Grant)
+    screen: ScreenMode = "none"
     shell: Literal["none", "read", "confirm"] = "none"
+    maven: MavenGrant = Field(default_factory=MavenGrant)
+    conda: devtools.CondaGrant = Field(default_factory=devtools.CondaGrant)
+    ssh: devtools.SshGrant = Field(default_factory=devtools.SshGrant)
     database: mysql_work.Grant = Field(default_factory=mysql_work.Grant)
 
     @model_validator(mode="after")
     def check_terminal(self):
         if self.shell != "none" and self.access == "none":
             raise ValueError("请先授予项目读取权限")
+        if self.maven.mode != "none" and self.access == "none":
+            raise ValueError("执行 Maven 需要先授予项目读取权限")
+        if self.maven.mode == "auto" and self.access not in {"auto", "develop"}:
+            raise ValueError("Maven 无人值守需要项目自动写入权限")
+        if self.conda.mode != "none" and self.access == "none":
+            raise ValueError("执行 Conda 需要先授予项目读取权限")
         return self
 
 
@@ -156,12 +183,15 @@ class Preferences(Input):
 
 class Question(Preferences):
     request_id: UUID
+    screen_id: Uploaded | None = None
     text: str = Field(default="", max_length=12000)
     attachments: list[Uploaded] = Field(default_factory=list, max_length=files.MAX_FILES)
     output: Literal["auto", "inline", "word"] = "auto"
-    mode: Literal["parallel", "review", "debate", "native", "supervise", "workflow", "auto"] = (
-        "parallel"
-    )
+    maven_change: bool = False
+    maven_diagnostics: bool = False
+    mode: Literal[
+        "parallel", "review", "debate", "native", "supervise", "workflow", "auto", "maven"
+    ] = "parallel"
     dependencies: list[Dependency] = Field(default_factory=list, max_length=90)
     supervisor_id: int | None = Field(default=None, gt=0, strict=True)
     rules: list[Rule] | None = Field(default=None, min_length=1, max_length=90)
@@ -192,6 +222,8 @@ async def check_room(rid: int, user: Current, request: Request):
 
 Owner = Annotated[Session, Depends(check_room)]
 app.include_router(features.routes(store, Current, Owner, jobs, mutate, send))
+app.include_router(meetings.routes(store, Owner))
+app.include_router(meeting_notes.routes(store, Owner))
 
 
 @app.get("/api/scenarios")
@@ -280,6 +312,7 @@ async def get_room(user: Owner, rid: int):
     project = await store.workspace(rid)
     link = mysql_work.connection(store, rid, user.digest)
     return dict(
+        screen=store.screen.state(rid, user) if store.screen else {"available": False},
         database=link.public() if link else {"connected": False},
         members=members,
         messages=rows,
@@ -346,14 +379,21 @@ async def write_person(user, rid, data, request, mid=None):
         if data.tests and data.access == "none":
             raise HTTPException(422, "需要先允许成员访问项目才能申请测试")
         check_browser(user, request, data.browser.sites)
-        if data.shell != "none" or data.database.mode != "none":
+        if (
+            data.shell != "none"
+            or data.database.mode != "none"
+            or data.screen != "none"
+            or data.maven.mode != "none"
+            or data.conda.mode != "none"
+            or data.ssh.mode != "none"
+        ):
             catalog.admin(user)
         if data.database.mode != "none":
             link = mysql_work.connection(store, rid, user.digest)
             existing = next((p for p in members if p["id"] == mid), {})
-            if (not link or not link.matches(data.database)) and existing.get(
-                "database"
-            ) != data.database.model_dump():
+            if (not link or not link.matches(data.database)) and (
+                mysql_work.Grant.model_validate(existing.get("database") or {}) != data.database
+            ):
                 raise HTTPException(409, "请先在本群连接对应授权库，再授予成员数据库权限")
         if mid is not None and not any(m["id"] == mid for m in members):
             raise HTTPException(404, "找不到这位成员")
@@ -391,6 +431,8 @@ async def write_person(user, rid, data, request, mid=None):
                 )
         except DuplicateKey as e:
             raise HTTPException(409, "群里已有同名成员") from e
+        if store.screen:
+            store.screen.revoke(room=rid, member=mid)
         send(user.id, rid, {"type": "members", "data": await store.members(rid)})
         return {"id": mid}
 
@@ -408,6 +450,8 @@ async def edit_person(user: Owner, rid: int, mid: int, data: Person, request: Re
 @app.delete("/api/rooms/{rid}/members/{mid}")
 async def remove_person(user: Owner, rid: int, mid: int):
     async with mutate, store.change_lock:
+        if store.screen:
+            store.screen.revoke(room=rid, member=mid)
         pruned = False
         async with store.transaction() as cur:
             await cur.execute("DELETE FROM members WHERE room=%s AND id=%s", (rid, mid))
@@ -427,6 +471,8 @@ async def remove_person(user: Owner, rid: int, mid: int):
 
 
 def finished(job, task):
+    if job.window_share:
+        job.window_share.close()
     if jobs.get(job.room) is job:
         jobs.pop(job.room)
     if not task.cancelled() and (err := task.exception()):
@@ -448,12 +494,39 @@ async def ask(user: Owner, rid: int, data: Question, request: Request):
             raise HTTPException(409, "本群仍在回复，请等待或停止本轮")
         people = await store.members(rid)
         selected = set(data.members)
+        if (data.maven_change or data.maven_diagnostics) and data.mode != "maven":
+            raise HTTPException(422, "仅 Maven 无人值守支持逐模块修改和只读诊断选项")
+        if data.mode == "maven":
+            catalog.admin(user)
+            if len(data.members) != 1 or data.screen_id:
+                raise HTTPException(422, "请选择一位 Maven 执行成员并结束窗口共享")
+            worker = next((p for p in people if p["id"] in selected), {})
+            if worker.get("maven", {}).get("mode") != "auto" or worker.get("access") not in {
+                "auto",
+                "develop",
+            }:
+                raise HTTPException(422, "请先为本成员授权项目自动写入和 Maven 无人值守")
+            if not data.text.strip() and not data.maven_change:
+                data.text = (
+                    "逐模块执行 Maven 验证，修复编译和测试失败，保持对外接口及入参出参不变。"
+                )
+        sharing = None
+        if data.screen_id:
+            catalog.admin(user)
+            if not store.screen:
+                raise HTTPException(409, screen.UNAVAILABLE)
+            try:
+                sharing = store.screen.require(rid, user, data.screen_id)
+            except ValueError as exc:
+                raise HTTPException(409, str(exc)) from exc
         if data.mode == "auto":
             if not selected:
                 try:
                     selected = set(routing.mentions(data.text, people))
                 except ValueError as exc:
                     raise HTTPException(422, str(exc)) from exc
+            if not selected and sharing:
+                selected = {sharing.member}
             if selected:
                 data.mode = "parallel"  # Explicit recipients always take priority.
             else:
@@ -531,6 +604,9 @@ async def ask(user: Owner, rid: int, data: Question, request: Request):
             data.native_count,
         )
         job.batch = request_id
+        job.maven_change = data.maven_change
+        if data.maven_diagnostics and job.maven_run:
+            job.maven_run.enable_diagnostics()
         job.owner_id = user.id
         job.session_id = user.digest
         if data.mode == "workflow":
@@ -556,10 +632,23 @@ async def ask(user: Owner, rid: int, data: Question, request: Request):
         job.output = data.output
         job.single_limit = data.single_limit
         job.round_limit = data.round_limit
+        if sharing:
+            try:
+                await store.screen.attach(job, data.screen_id)
+            except ValueError as exc:
+                raise HTTPException(409, str(exc)) from exc
+            except (TimeoutError, OSError) as exc:
+                raise HTTPException(409, "窗口未能连接，请重新选择") from exc
         try:
             await job.prepare()
         except UploadConflict as exc:
+            if sharing:
+                sharing.close()
             raise HTTPException(409, "附件已过期或已被发送，请重新选择") from exc
+        except BaseException:
+            if sharing:
+                sharing.close()
+            raise
         jobs[rid] = job
         send(user.id, rid, {"type": "busy", "data": True})
         job.task = asyncio.create_task(job.run(gate))

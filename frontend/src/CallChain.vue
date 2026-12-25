@@ -41,6 +41,7 @@ const modeLabel = {
   debate: '正反辩论',
   supervise: '实时监督',
   workflow: '任务编排',
+  maven: 'Maven 无人值守',
   native: '原生蜂群',
 }
 </script>
@@ -58,7 +59,7 @@ const modeLabel = {
     <div v-if="active && pending.length" class="requests">
       <button v-for="n in pending" :key="n.id" @click="emit('jump', n.id!)">
         <MousePointerClick :size="14" />{{ n.name }} ·
-        {{ n.command ? n.label : n.label === '接管中' ? '交还浏览器' : '确认浏览器操作' }}
+        {{ n.command || n.screen ? n.label : n.label === '接管中' ? '交还浏览器' : '确认浏览器操作' }}
         <ArrowRight :size="12" />
       </button>
     </div>

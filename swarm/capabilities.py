@@ -6,9 +6,10 @@ import secrets
 import threading
 from contextlib import asynccontextmanager, suppress
 
-from . import browser, changes, commands, patches, text_windows, workspace
+from . import browser, changes, commands, devtools, patches, screen, text_windows, workspace
 from .bridge import Bridge
 from .db import encode, now
+from .programs import MAVEN_CALL_SECONDS
 
 
 def spec(name, description, /, **fields):
@@ -52,6 +53,21 @@ def patch_spec(name, description):
 
 
 TOOLS = {
+    "swarm_ssh": spec(
+        "ssh",
+        "在已授权主机执行一条只读命令。仅支持 " + "、".join(devtools.REMOTE),
+        command="string",
+    ),
+    "swarm_conda": spec(
+        "conda",
+        "操作已绑定 Conda 环境。action 只接受 list、version，授权检查后支持 pytest、unittest、compileall。",
+        action="string",
+    ),
+    "swarm_maven": spec(
+        "maven",
+        "在隔离副本执行 mvn clean verify 并检查测试报告。module 传 POM 声明的相对目录，传空字符串验证全部。不得传参数。",
+        module="string",
+    ),
     "swarm_shell": spec(
         "shell",
         "仅执行项目内受限 Shell 命令。"
@@ -65,6 +81,24 @@ TOOLS = {
         + commands.SQL
         + "有审批权限时才可申请新增结构。",
         sql="string",
+    ),
+    "swarm_screen_view": spec(
+        "screen_view", "识别用户本轮选定的 Mac 窗口，返回实时画面和允许操作的控件编号。"
+    ),
+    "swarm_screen_click": spec(
+        "screen_click", "按最新窗口识别中的编号点击一个可点击控件。", ref="integer"
+    ),
+    "swarm_screen_fill": spec(
+        "screen_fill",
+        "在当前窗口的普通输入框中填入一行非敏感文字，会替换原内容。",
+        ref="integer",
+        text="string",
+    ),
+    "swarm_screen_scroll": spec(
+        "screen_scroll",
+        "操作当前窗口的滚动区。direction 为 up 或 down。",
+        ref="integer",
+        direction="string",
     ),
     "swarm_browser_open": spec(
         "browser_open",
@@ -163,7 +197,14 @@ TOOLS = {
 }
 LABELS = {
     "swarm_shell": "受限 Shell",
+    "swarm_maven": "Maven 编译与测试",
+    "swarm_ssh": "SSH 远程检查",
+    "swarm_conda": "Conda 环境",
     "swarm_database": "MySQL 操作",
+    "swarm_screen_view": "识别 Mac 窗口",
+    "swarm_screen_click": "点击窗口控件",
+    "swarm_screen_fill": "填写窗口文本",
+    "swarm_screen_scroll": "滚动窗口",
     "swarm_browser_open": "打开网页",
     "swarm_browser_read": "读取网页",
     "swarm_browser_screenshot": "网页截图",
@@ -224,6 +265,7 @@ def checked_arguments(tool, raw):
 
 def allowed(person, files):
     names = list(browser.allowed(person))
+    names.extend(screen.allowed(person))
     names.extend(commands.allowed(person))
     if person.get("_monitored"):
         names.append("swarm_progress")
@@ -246,6 +288,8 @@ def allowed(person, files):
 
 def directions(person, files):
     parts = []
+    if instruction := screen.instructions(person):
+        parts.append(instruction)
     if instruction := commands.instructions(person):
         parts.append(instruction)
     if instruction := browser.instructions(person):
@@ -359,11 +403,14 @@ class Tools:
                 | {
                     "annotations": {
                         "readOnlyHint": key not in WRITES
-                        and key not in commands.TOOLS
+                        and key not in commands.ALL_TOOLS
                         and key not in browser.INTERACT
+                        and key not in screen.INTERACT
                         and key != "swarm_run_check",
                         "destructiveHint": key in {"swarm_write_file", "swarm_patch_file"},
-                        "openWorldHint": key in browser.BROWSER or key in commands.TOOLS,
+                        "openWorldHint": key in browser.BROWSER
+                        or key in commands.ALL_TOOLS
+                        or key in screen.TOOLS,
                     }
                 }
                 for key in sorted(names)
@@ -371,7 +418,10 @@ class Tools:
             async with Bridge(specs, self.mcp) as bridge:
                 client.bridge_url = bridge.url
                 client.bridge_writes = tuple(
-                    sorted(names & (WRITES | set(browser.INTERACT) | commands.TOOLS))
+                    sorted(
+                        names
+                        & (WRITES | set(browser.INTERACT) | commands.ALL_TOOLS | screen.INTERACT)
+                    )
                 )
                 try:
                     yield
@@ -386,8 +436,12 @@ class Tools:
         answer = asyncio.get_running_loop().create_future()
         self.batch.client.events.put_nowait(("swarm/tool", dict(params, reply=answer)))
         timeout = (
-            215
-            if params.get("tool") in browser.BROWSER or params.get("tool") in commands.TOOLS
+            MAVEN_CALL_SECONDS
+            if params.get("tool") == "swarm_maven"
+            else 215
+            if params.get("tool") in browser.BROWSER
+            or params.get("tool") in commands.ALL_TOOLS
+            or params.get("tool") in screen.TOOLS
             else 125
             if self.batch.supervision
             else 42
@@ -490,13 +544,19 @@ class Tools:
                     if m["status"] != "running" or self.batch.stopping or fut.done():
                         raise ValueError("本轮监督已停止")
                 result = await self.execute(m, person, tool, args, step, fut)
-                if (
-                    self.batch.supervision
-                    and tool == "swarm_run_check"
-                    and m["status"] == "running"
-                ):
+                check_name = (
+                    args["runner"]
+                    if tool == "swarm_run_check"
+                    else "Maven clean verify"
+                    if tool == "swarm_maven"
+                    else "Conda " + args["action"]
+                    if tool == "swarm_conda"
+                    and args["action"] in {"pytest", "unittest", "compileall"}
+                    else ""
+                )
+                if self.batch.supervision and check_name and m["status"] == "running":
                     await self.batch.supervision.lanes[m["member"]].check(
-                        "测试结果", args["runner"] + (" · 通过" if result[2] else " · 未通过")
+                        "测试结果", check_name + (" · 通过" if result[2] else " · 未通过")
                     )
             except (OSError, ValueError) as exc:
                 result = (changes.reason(exc), None, False)
@@ -527,7 +587,15 @@ class Tools:
     async def execute(self, m, person, tool, args, step, fut):
         image = None
         store = self.batch.store
-        if tool in commands.TOOLS:
+        if tool in screen.TOOLS:
+            if not (lease := getattr(self.batch, "window_share", None)):
+                raise ValueError(screen.ENDED)
+            try:
+                return await lease.execute(m, tool, args, step, fut)
+            except (OSError, TimeoutError) as exc:
+                lease.close()
+                raise ValueError("窗口通道无响应，已结束共享") from exc
+        if tool in commands.ALL_TOOLS:
             return await self.commands.execute(m, person, tool, args, step, fut)
         if tool in browser.BROWSER:
             try:
@@ -586,6 +654,8 @@ class Tools:
             self.versions[key] = (result.version, more)
         elif tool in WRITES:
             path = workspace.writable(args["path"])
+            if run := getattr(self.batch, "maven_run", None):
+                await run.authorize_write(m, path, tool == "swarm_create_directory")
             key = (m["id"], changes.target_key(self.project, path))
             async with store.change_lock:
                 version, more = self.versions.get(key, (None, 0))
@@ -726,10 +796,14 @@ class Tools:
         return output, None, success
 
     def complete(self, m):
+        if lease := getattr(self.batch, "window_share", None):
+            lease.cancel(m)
         self.browser.cancel(m)
         self.commands.cancel(m)
         if stop := self.checks.get(m["member"]):
             stop.set()
+        if m.get("model") == "Maven" and not m.get("thread_id"):
+            return
         p = self.people.get(m["member"], {})
         for name in p.get("skills", []):
             if name not in self.used.get(m["id"], set()):

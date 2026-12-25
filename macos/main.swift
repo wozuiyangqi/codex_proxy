@@ -7,11 +7,13 @@ struct ServiceInfo: Decodable {
     let data: String
 }
 
-final class App: NSObject, NSApplicationDelegate, WKUIDelegate, WKNavigationDelegate, WKScriptMessageHandler, WKDownloadDelegate {
+final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, WKUIDelegate, WKNavigationDelegate, WKScriptMessageHandler, WKDownloadDelegate {
     var window: NSWindow!
     var web: WKWebView!
     var splash: NSTextField!
     var server: Process?
+    let recording = MeetingHost()
+    var windowChannel:WindowChannel?
     var info: ServiceInfo?
     var quitting=false
     var didShowError=false
@@ -30,7 +32,12 @@ final class App: NSObject, NSApplicationDelegate, WKUIDelegate, WKNavigationDele
         buildMenu()
         let cfg=WKWebViewConfiguration()
         cfg.userContentController.add(self,name:"swarm")
-        web=WKWebView(frame:.zero,configuration:cfg)
+        cfg.userContentController.addScriptMessageHandler(recording,contentWorld:.page,name:"meeting")
+        let site=MeetingWebView(frame:.zero,configuration:cfg)
+        web=site
+        recording.allowed={ [weak self] url in self?.local(url) == true }
+        recording.notify={ [weak self] in self?.event("swarm-audio","pending") }
+        site.enableRecordingDrops(recording)
         web.uiDelegate=self
         web.navigationDelegate=self
         web.allowsBackForwardNavigationGestures=false
@@ -38,6 +45,8 @@ final class App: NSObject, NSApplicationDelegate, WKUIDelegate, WKNavigationDele
         let size=NSSize(width:min(1320,screen.width-50),height:min(880,screen.height-50))
         window=NSWindow(contentRect:NSRect(origin:.zero,size:size),styleMask:[.titled,.resizable,.closable,.miniaturizable],backing:.buffered,defer:false)
         window.title="GPTBot"
+        recording.window=window
+        window.delegate=self
         window.contentMinSize=NSSize(width:680,height:540)
         window.isReleasedWhenClosed=false
         window.contentView=web
@@ -54,10 +63,13 @@ final class App: NSObject, NSApplicationDelegate, WKUIDelegate, WKNavigationDele
         NSApp.activate(ignoringOtherApps:true)
         start()
     }
+    func application(_ application: NSApplication, open urls: [URL]) {
+        recording.offer(urls)
+    }
     func buildMenu(){
         let bar=NSMenu()
         func submenu(_ name:String)->NSMenu{
-            let item=NSMenuItem()
+            let item=NSMenuItem(title:name,action:nil,keyEquivalent:"")
             bar.addItem(item)
             let menu=NSMenu(title:name)
             bar.setSubmenu(menu,for:item)
@@ -65,6 +77,8 @@ final class App: NSObject, NSApplicationDelegate, WKUIDelegate, WKNavigationDele
         }
         let app=submenu("GPTBot")
         app.addItem(withTitle:"关于 GPTBot",action:#selector(NSApplication.orderFrontStandardAboutPanel(_:)),keyEquivalent:"")
+        let release=app.addItem(withTitle:"停止共享窗口",action:#selector(stopScreen),keyEquivalent:".")
+        release.keyEquivalentModifierMask=[.command,.option]
         app.addItem(.separator())
         app.addItem(withTitle:"打开数据目录",action:#selector(openDirectory),keyEquivalent:"")
         app.addItem(withTitle:"切换数据目录…",action:#selector(chooseDirectory),keyEquivalent:"")
@@ -72,6 +86,7 @@ final class App: NSObject, NSApplicationDelegate, WKUIDelegate, WKNavigationDele
         app.addItem(.separator())
         app.addItem(withTitle:"隐藏 GPTBot",action:#selector(NSApplication.hide(_:)),keyEquivalent:"h")
         app.addItem(withTitle:"退出 GPTBot",action:#selector(NSApplication.terminate(_:)),keyEquivalent:"q")
+        recording.addMenuItems(to:submenu("会议"))
         let edit=submenu("编辑")
         for (title,selector,key) in [("撤销","undo:","z"),("重做","redo:","Z"),("剪切","cut:","x"),("复制","copy:","c"),("粘贴","paste:","v"),("全选","selectAll:","a")] {
             edit.addItem(withTitle:title,action:Selector(selector),keyEquivalent:key)
@@ -85,6 +100,7 @@ final class App: NSObject, NSApplicationDelegate, WKUIDelegate, WKNavigationDele
         NSApp.windowsMenu=win
         NSApp.mainMenu=bar
     }
+    @objc func stopScreen(){windowChannel?.stop()}
     @objc func reload(){web.reload()}
     @objc func openDirectory(){
         if let data=info?.data {NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath:data)])}
@@ -114,6 +130,7 @@ final class App: NSObject, NSApplicationDelegate, WKUIDelegate, WKNavigationDele
             proc.arguments=["-I","-B","-S",dir.appendingPathComponent("server.py").path]
             proc.currentDirectoryURL=support
             let allowed:Set<String>=["HOME","USER","TMPDIR","LANG","LC_ALL","CODEX_HOME",
+                "SSH_AUTH_SOCK","JAVA_HOME","MAVEN_HOME","M2_HOME","CONDA_EXE",
                 "HTTPS_PROXY","HTTP_PROXY","ALL_PROXY","NO_PROXY","https_proxy","http_proxy","all_proxy","no_proxy"]
             var env=ProcessInfo.processInfo.environment.filter{allowed.contains($0.key)}
             env["SWARM_DATA_DIR"]=support.path
@@ -123,7 +140,11 @@ final class App: NSObject, NSApplicationDelegate, WKUIDelegate, WKNavigationDele
             let pipe=Pipe()
             proc.standardOutput=pipe
             proc.standardError=FileHandle.standardError
-            proc.standardInput=FileHandle.nullDevice
+            let picker=WindowPicker(parent:window)
+            let channel=try WindowChannel(choose:{ request in try await picker.choose(request) },
+                                          dismiss:{picker.cancel()})
+            windowChannel=channel
+            channel.prepare(proc)
             proc.terminationHandler={ [weak self] _ in
                 DispatchQueue.main.async{
                     guard let self=self,!self.quitting else{return}
@@ -132,6 +153,7 @@ final class App: NSObject, NSApplicationDelegate, WKUIDelegate, WKNavigationDele
             }
             server=proc
             try proc.run()
+            channel.start()
             DispatchQueue.global().async {
                 var data=Data()
                 while data.count<16384 {
@@ -144,6 +166,7 @@ final class App: NSObject, NSApplicationDelegate, WKUIDelegate, WKNavigationDele
                 DispatchQueue.main.async{
                     guard !self.quitting,let entry=entry else{return}
                     self.info=entry
+                    self.recording.dataRoot=URL(fileURLWithPath:entry.data,isDirectory:true)
                     if let url=URL(string:"http://127.0.0.1:\(entry.port)/"){self.web.load(URLRequest(url:url))}
                 }
             }
@@ -191,8 +214,13 @@ final class App: NSObject, NSApplicationDelegate, WKUIDelegate, WKNavigationDele
         }
     }
     func applicationShouldTerminateAfterLastWindowClosed(_ sender:NSApplication)->Bool{true}
+    func windowWillClose(_ note:Notification){
+        if note.object as? NSWindow === window {windowChannel?.stop()}
+    }
     func applicationWillTerminate(_ note:Notification){
         quitting=true
+        recording.inbox.clear()
+        windowChannel?.stop()
         if let proc=server,proc.isRunning {proc.terminate()}
     }
     func webView(_ webView:WKWebView,didFinish navigation:WKNavigation!){splash.isHidden=true}

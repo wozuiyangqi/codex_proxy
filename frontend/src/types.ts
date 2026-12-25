@@ -49,6 +49,7 @@ export type BrowserGrant = {
 }
 export type Question = { member: number | null; name: string; text: string }
 export type Report = {
+  meeting?: import('./meetingTypes').Card
   revision?: number
   chain?: Chain
   exports?: Partial<Record<ExportKind, ExportInfo>>
@@ -72,9 +73,12 @@ export type Attachment = {
   chars?: number
 }
 export type Step = {
+  awaiting_screen?: boolean
+  screen_uncertain?: boolean
   tool?: string
   command_request?: string
-  operation?: 'shell' | 'metadata' | 'ddl'
+  recovered?: boolean
+  operation?: 'shell' | 'metadata' | 'ddl' | 'maven' | 'conda' | 'ssh'
   impact?: string
   preview?: string
   scope?: string
@@ -124,11 +128,46 @@ export type Catalog = {
   warnings: string[]
 }
 export type RestrictedMode = 'none' | 'read' | 'confirm'
-export type DatabaseTarget = { name: string; user: string; port: number }
+export type ScreenMode = 'read' | 'confirm' | 'auto'
+export type ScreenGrant = ScreenMode | 'none'
+export type WindowShare = {
+  available: true
+  id: string
+  app: string
+  member: number
+  mode: ScreenMode
+  seconds: number
+  expires: number | null
+  started: boolean
+  reads: number
+  actions: number
+  pending: null | {
+    token: string
+    expires: number
+    message: number
+    kind: 'click' | 'fill' | 'scroll'
+    label: string
+    value: string
+    rect: number[]
+  }
+}
+export type DatabaseTarget = { host?: string; name: string; user: string; port: number }
+export type DevelopmentGrants = {
+  maven: {
+    mode: 'none' | 'verify' | 'auto'
+    executable: string
+    java_home: string
+    repository: string
+    retries: number
+  }
+  conda: { mode: 'none' | 'read' | 'run'; environment: string; executable: string }
+  ssh: { mode: RestrictedMode; host: string; port: number; user: string }
+}
 export type DatabaseState =
   { connected: false } | (DatabaseTarget & { connected: true; version: string })
 export type DatabaseGrant = DatabaseTarget & { mode: RestrictedMode }
-export type Member = {
+export type Member = Partial<DevelopmentGrants> & {
+  screen?: ScreenGrant
   browser?: BrowserGrant
   shell?: RestrictedMode
   database?: DatabaseGrant
@@ -171,7 +210,8 @@ export type Account = {
   models: { id: string; label: string; default: boolean; efforts: string[] }[]
   limits: { usedPercent: number; windowDurationMins: number; resetsAt: number }[]
 }
-export type Mode = 'auto' | 'parallel' | 'review' | 'debate' | 'native' | 'supervise' | 'workflow'
+export type Mode =
+  'auto' | 'parallel' | 'review' | 'debate' | 'native' | 'supervise' | 'workflow' | 'maven'
 export type User = { id: number; username: string; owner: boolean }
 export type Scenario = {
   key: string
@@ -184,16 +224,26 @@ let identity = 0
 export function setIdentity(id: number) {
   identity = id
 }
-async function request(path: string, method = 'GET', body?: unknown, binary = false) {
+async function request(
+  path: string,
+  method = 'GET',
+  body?: unknown,
+  binary = false,
+  signal?: AbortSignal,
+) {
   const viewer = identity
   const res = await fetch('/api' + path, {
     method,
+    signal,
     headers: {
       'X-Swarm-Local': '1',
-      ...(body instanceof FormData ? {} : { 'Content-Type': 'application/json' }),
+      ...(body instanceof FormData || body instanceof Blob
+        ? {}
+        : { 'Content-Type': 'application/json' }),
       ...(viewer ? { 'X-Swarm-User': String(viewer) } : {}),
     },
-    body: body instanceof FormData ? body : body ? JSON.stringify(body) : undefined,
+    body:
+      body instanceof FormData || body instanceof Blob ? body : body ? JSON.stringify(body) : undefined,
   })
   if (viewer !== identity) throw new Error('登录用户已变更')
   if (!res.ok) {
@@ -211,8 +261,11 @@ async function request(path: string, method = 'GET', body?: unknown, binary = fa
   if (viewer !== identity) throw new Error('登录用户已变更')
   return result
 }
-export const api = (path: string, method = 'GET', body?: unknown) => request(path, method, body)
+export const api = (path: string, method = 'GET', body?: unknown, signal?: AbortSignal) =>
+  request(path, method, body, false, signal)
 export const blob = (path: string): Promise<Blob> => request(path, 'GET', undefined, true)
+export const postBlob = (path: string, body: unknown, signal?: AbortSignal): Promise<Blob> =>
+  request(path, 'POST', body, true, signal)
 export async function download(path: string, filename: string) {
   const data = await blob(path)
   saveBlob(data, filename)

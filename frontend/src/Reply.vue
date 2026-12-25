@@ -23,12 +23,14 @@ defineEmits<{ stop: []; quote: []; error: [e: unknown]; history: [id: string] }>
 const copied = ref(false)
 const more = ref(false)
 const m = computed(() => props.message)
+const mavenGate = computed(() => m.value.model === 'Maven' && m.value.role === '无人值守验收')
 const expanded = ref(false)
-const dense = computed(() => oneLine(m.value, props.compact, props.many))
+const dense = computed(() => !mavenGate.value && oneLine(m.value, props.compact, props.many))
 const snippet = computed(() => excerpt(m.value, props.questions))
 const fold = computed(
   () =>
-    dense.value || (!!props.compact && (m.value.content.length > 180 || snippet.value.followup)),
+    !mavenGate.value &&
+    (dense.value || (!!props.compact && (m.value.content.length > 180 || snippet.value.followup))),
 )
 const time = computed(() =>
   new Date(m.value.created).toLocaleTimeString('zh-CN', {
@@ -151,7 +153,8 @@ async function copy() {
         @history="$emit('history', $event)"
         @error="$emit('error', $event)"
       />
-      <div v-if="fold && !expanded" class="answer fold-preview">
+      <div v-if="mavenGate && m.content" class="maven-result" :class="m.status">{{ m.content }}</div>
+      <div v-else-if="fold && !expanded" class="answer fold-preview">
         {{ snippet.text }}<span v-if="m.status === 'running'"> …</span>
       </div>
       <div class="answer" v-else-if="m.content">
@@ -172,7 +175,11 @@ async function copy() {
         v-if="m.status === 'queued' || (m.status === 'running' && (!m.content || !!m.detail))"
         :message="m"
       />
-      <div v-else-if="m.detail" class="note" :class="{ failed: m.status === 'failed' }">
+      <div
+        v-else-if="m.detail && (!mavenGate || !m.content.includes(m.detail))"
+        class="note"
+        :class="{ failed: m.status === 'failed' }"
+      >
         {{ m.detail }}
       </div>
       <div class="actions" v-if="m.status !== 'queued' && m.status !== 'running'">
@@ -214,6 +221,29 @@ async function copy() {
 </template>
 
 <style scoped>
+.maven-result {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  overflow: auto;
+  max-height: 330px;
+  border-radius: 12px;
+  padding: 12px 15px;
+  margin-top: 12px;
+  line-height: 1.75;
+  font-size: 14px;
+  background: var(--mist);
+}
+.maven-result.done {
+  background: #eef8f2;
+  color: #236448;
+}
+.maven-result.done::first-line {
+  font-weight: 650;
+}
+.maven-result.failed {
+  background: #fff2ed;
+  color: #963f2c;
+}
 .mini button {
   width: 100%;
   padding: 7px 8px;

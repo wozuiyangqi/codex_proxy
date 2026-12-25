@@ -6,12 +6,26 @@
 <key>CFBundleIdentifier</key><string>local.codexswarm.chat</string>
 <key>CFBundleExecutable</key><string>GPTBot</string>
 <key>CFBundleIconFile</key><string>GPTBot.icns</string>
-<key>CFBundleVersion</key><string>10</string>
-<key>CFBundleShortVersionString</key><string>1.6.0</string>
+<key>CFBundleVersion</key><string>14</string>
+<key>CFBundleShortVersionString</key><string>1.8.2</string>
+<key>CFBundleDocumentTypes</key>
+<array>
+  <dict>
+    <key>CFBundleTypeName</key><string>会议录音</string>
+    <key>CFBundleTypeRole</key><string>Viewer</string>
+    <key>LSHandlerRank</key><string>Alternate</string>
+    <key>LSItemContentTypes</key>
+    <array>
+      <string>com.apple.m4a-audio</string><string>public.mpeg-4-audio</string><string>public.mp3</string>
+      <string>com.microsoft.waveform-audio</string>
+    </array>
+  </dict>
+</array>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleDevelopmentRegion</key><string>zh_CN</string>
 <key>LSMinimumSystemVersion</key><string>14.0</string>
 <key>NSHighResolutionCapable</key><true/>
+<key>NSScreenCaptureUsageDescription</key><string>按你每轮的选择，只识别指定的应用窗口。画面会发给 Codex。</string>
 <key>NSAppTransportSecurity</key><dict><key>NSAllowsLocalNetworking</key><true/></dict>
 <key>NSDesktopFolderUsageDescription</key><string>按你的授权读写项目文件、读取附件或保存文档。</string>
 <key>NSDocumentsFolderUsageDescription</key><string>按你的授权读写项目文件、读取附件或保存文档。</string>

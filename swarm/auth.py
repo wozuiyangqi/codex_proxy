@@ -132,6 +132,8 @@ class Accounts:
         queue.put_nowait(code)
 
     def disconnect(self, *, uid=None, key=None):
+        if (hub := getattr(self.store, "screen", None)) and (uid == OWNER or key):
+            hub.revoke(session=None if uid == OWNER else key)
         for job in list(self.jobs.values()):
             if uid == OWNER or key and getattr(job, "session_id", None) == key:
                 if command_gate := getattr(getattr(job, "tools", None), "commands", None):
